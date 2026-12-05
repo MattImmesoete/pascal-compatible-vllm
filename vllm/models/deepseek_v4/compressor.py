@@ -208,6 +208,9 @@ class DeepseekCompressor(nn.Module):
     performance.
     """
 
+    # False for subclasses that run none of these kernels.
+    register_jit_warmups: ClassVar[bool] = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -313,7 +316,7 @@ class DeepseekCompressor(nn.Module):
                 f"Unsupported head_dim for fused quant+cache: {self.head_dim}"
             )
 
-        if vllm_config.kernel_config.enable_jit_warmup:
+        if self.register_jit_warmups and vllm_config.kernel_config.enable_jit_warmup:
             _SAVE_PARTIAL_STATES_KERNEL.register_warmup(
                 head_dim=self.head_dim,
                 compress_ratio=self.compress_ratio,

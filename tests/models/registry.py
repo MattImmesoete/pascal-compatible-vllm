@@ -261,6 +261,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
     "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
+    "Ernie5_5_MoeForCausalLM": _HfExamplesInfo(
+        "baidu/ERNIE-5.5-Flash-Preview", is_available_online=False
+    ),
     "ExaoneForCausalLM": _HfExamplesInfo(
         "LGAI-EXAONE/EXAONE-3.0-7.8B-Instruct", trust_remote_code=True
     ),

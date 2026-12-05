@@ -107,7 +107,12 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         self.block_size = block_size
         # uint8: fp8_ds_mla UE8M0 paged layout. bfloat16 / float8_e4m3fn:
         # contiguous full-cache layout.
-        assert self.dtype in (torch.uint8, torch.bfloat16, torch.float8_e4m3fn)
+        assert self.dtype in (
+            torch.uint8,
+            torch.bfloat16,
+            torch.float16,
+            torch.float8_e4m3fn,
+        )
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]

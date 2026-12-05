@@ -322,6 +322,7 @@ class ModelArchConfigConvertorBase:
             "deepseek_v4",
             "deepseek_v41",
             "dots3_note",
+            "ernie5_5_moe",
             "deepseek_mtp",
             "k3_dspark",
             "glm5_next",
