@@ -1,5 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Questions
-    url: https://discuss.vllm.ai
-    about: Ask questions and discuss with other vLLM community members
+  - name: vLLM issues not specific to Pascal GPUs
+    url: https://github.com/vllm-project/vllm/issues
+    about: This is an unofficial Pascal fork. Report issues that also occur with upstream vLLM to the vLLM project.
+  - name: Security vulnerabilities
+    url: https://github.com/MattImmesoete/pascal-compatible-vllm/security/advisories/new
+    about: Report security issues privately (see SECURITY.md), not as a public issue.

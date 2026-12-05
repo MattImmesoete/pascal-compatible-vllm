@@ -1,4 +1,57 @@
 <!-- markdownlint-disable MD001 MD041 -->
+# vLLM for Pascal GPUs
+
+> [!IMPORTANT]
+> **An unofficial fork of vLLM.** This repository is vLLM v0.32.0 plus support for NVIDIA Pascal cards (compute
+> capability 6.1: Tesla P40, GTX 10-series, Titan Xp) and streamed GGUF serving of mixture-of-experts models. It is not
+> affiliated with or endorsed by the vLLM project. Report problems with this fork here, not to upstream vLLM.
+> Status: **experimental**.
+
+Serve current mixture-of-experts models locally on Tesla P40s (private data, no rate limits, hardware you own) with
+vLLM's continuous batching, OpenAI-compatible server, reasoning and tool-call parsers. On two used Tesla P40s (about
+$570; two used RTX 3090s with the same 48 GB cost about $3,300), **Qwen4-35B-A3B** (Unsloth `UD-Q4_K_XL` GGUF) decodes
+**179 tokens/s** across 32 concurrent requests and **8-25 % more tokens/s than llama.cpp from 4 concurrent requests
+up**, with both engines given the same memory reservations. llama.cpp is still faster for one or two requests and for
+single-request prefill. That makes a pair of P40s a practical local host for concurrent workloads: agent teams, agent
+loops and graphs, and multi-user inference. Known limits: two validated model architectures, text only, no prefix
+caching yet, source build only.
+
+![Total decode throughput vs concurrent requests, vLLM vs llama.cpp on two Tesla P40s](docs/assets/pascal/pascal_qwen4_decode.svg)
+
+Setup, method, every number and its qualifications (PCIe x16 + x8, 250 W, pipeline parallel = 2, the quantization, the
+versions, the price source, where llama.cpp is the better choice):
+[Performance on Pascal GPUs](docs/features/pascal_performance.md).
+
+## Status
+
+| Area | Status |
+| --- | --- |
+| Qwen4-35B-A3B `UD-Q4_K_XL`, two Tesla P40, `-pp 2` | **Tested**: benchmarks, log-probabilities against a llama.cpp reference, chat, reasoning and tool calls through `vllm serve` |
+| MTP speculative decoding (Qwen4) | Experimental: works with `vllm serve`; faster at one to eight concurrent requests in the benchmark (more not measured) |
+| One Tesla P40 (Qwen4, part of the experts in host RAM) | Experimental: runs and passes the correctness check; performance figures to follow |
+| ERNIE 5.5 Flash (`IQ3_XXS` GGUF) | Experimental: validated on two P40s plus an RTX 3090 only |
+| Pascal and newer cards in one host | Experimental: builds for `"6.1;8.6"`; tested with ERNIE 5.5 only |
+| Other GGUF models and quantizations | Not yet: the streamed GGUF path covers the Qwen4 and ERNIE 5.5 architectures |
+| GTX 10-series, Titan Xp | Same compute capability as the P40; untested |
+
+More hardware, models and measurements are on the way.
+
+## Get started
+
+1. **Install** (source build: CUDA 12.x below 12.8, PyTorch for CUDA 12.6, the patched Triton from
+   [triton-pascal](https://github.com/MattImmesoete/triton-pascal)): [Pascal install](docs/features/pascal_install.md).
+2. **Serve Qwen4-35B-A3B**: [Qwen4 on Pascal](docs/features/pascal_gguf_qwen4.md).
+3. **Serve ERNIE 5.5 Flash**: [ERNIE 5.5 on Pascal](docs/features/pascal_gguf_ernie55.md).
+4. **Reproduce the benchmarks**: [benchmarks/pascal](benchmarks/pascal/README.md).
+
+Security reports: [SECURITY.md](SECURITY.md). Third-party code and attribution: [NOTICE](NOTICE). Thanks to the vLLM
+project, Baidu (ERNIE), ggml/llama.cpp (the GGUF format and the reference this fork is checked against) and Unsloth (the
+quantized checkpoints).
+
+---
+
+*Everything below is upstream vLLM's README.*
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">

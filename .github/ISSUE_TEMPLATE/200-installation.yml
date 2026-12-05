@@ -1,5 +1,5 @@
-name: 🛠️ Installation
-description: Report an issue here when you hit errors during installation.
+name: Installation problem (Pascal fork)
+description: Errors while installing or building this unofficial Pascal fork of vLLM.
 title: "[Installation]: "
 labels: ["installation"]
 
@@ -7,41 +7,28 @@ body:
 - type: markdown
   attributes:
     value: >
-      #### Before submitting an issue, please make sure the issue hasn't been already addressed by searching through [the existing and past issues](https://github.com/vllm-project/vllm/issues?q=is%3Aissue+sort%3Acreated-desc+).
+      This is the unofficial vLLM fork for NVIDIA Pascal GPUs. Please follow
+      [the Pascal install guide](https://github.com/MattImmesoete/pascal-compatible-vllm/blob/HEAD/docs/features/pascal_install.md)
+      first. Installation problems with upstream vLLM go to [vllm-project/vllm](https://github.com/vllm-project/vllm/issues).
 - type: textarea
   attributes:
-    label: Your current environment
+    label: Environment
     description: |
-      Please run the following and paste the output below.
-      ```sh
-      wget https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/collect_env.py
-      # For security purposes, please feel free to check the contents of collect_env.py before running it.
-      python collect_env.py
-      ```
-      It is suggested to download and execute the latest script, as vllm might frequently update the diagnosis information needed for accurately and quickly responding to issues.
-    value: |
-      ```text
-      The output of `python collect_env.py`
-      ```
+      GPU model(s), NVIDIA driver, CUDA toolkit, Python and torch versions, and the output of
+      `python -m vllm.utils.pascal_triton` if vLLM imports.
   validations:
     required: true
 - type: textarea
   attributes:
-    label: How you are installing vllm
-    description: |
-      Paste the full command you are trying to execute.
-    value: |
-      ```sh
-      pip install -vvv vllm
-      ```
-- type: markdown
+    label: Install command
+    description: The full commands you ran.
+    render: sh
+  validations:
+    required: true
+- type: textarea
   attributes:
-    value: >
-      Thanks for contributing 🎉!
-- type: checkboxes
-  id: askllm
-  attributes:
-    label: Before submitting a new issue...
-    options:
-      - label: Make sure you already searched for relevant issues, and asked the chatbot living at the bottom right corner of the [documentation page](https://docs.vllm.ai/en/latest/), which can answer lots of frequently asked questions.
-        required: true
+    label: Error output
+    description: The full output of the failing step.
+    render: text
+  validations:
+    required: true

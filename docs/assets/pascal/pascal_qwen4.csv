@@ -1,0 +1,20 @@
+chart,metric,x,vllm,llama_cpp,unit
+decode,total output tokens/s (including time to first token),1,36.4,42.5,tok/s
+decode,total output tokens/s (including time to first token),2,59.8,65.1,tok/s
+decode,total output tokens/s (including time to first token),4,99.8,92.0,tok/s
+decode,total output tokens/s (including time to first token),8,132.0,105.7,tok/s
+decode,total output tokens/s (including time to first token),16,154.4,126.9,tok/s
+decode,total output tokens/s (including time to first token),32,178.9,148.3,tok/s
+decode,decode speed per request (1000 / time per output token),1,37.8,44.1,tok/s
+prefill,prompt throughput,1 × 2k,817,1078,tok/s
+prefill,prompt throughput,1 × 4k,896,1212,tok/s
+prefill,prompt throughput,1 × 8k,944,1242,tok/s
+prefill,prompt throughput,4 × 4k,996,991,tok/s
+prefill,prompt throughput,8 × 4k,1003,902,tok/s
+mtp,total output tokens/s (including time to first token),1,52.9,56.6,tok/s
+mtp,total output tokens/s (including time to first token),2,73.4,73.0,tok/s
+mtp,total output tokens/s (including time to first token),4,114.7,88.7,tok/s
+mtp,total output tokens/s (including time to first token),8,140.8,110.5,tok/s
+mtp,decode speed per request (1000 / time per output token),1,56.1,59.6,tok/s
+mixed,total throughput,16,518,428,tok/s
+mixed,mean TTFT,16,8.8,20.3,s

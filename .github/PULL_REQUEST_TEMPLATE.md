@@ -1,33 +1,17 @@
-<!-- markdownlint-disable -->
+# Pull request
 
-## Overview
+<!-- This is the unofficial Pascal fork of vLLM. Changes that are not specific to Pascal belong upstream:
+https://github.com/vllm-project/vllm -->
 
-<!-- Summarize the change in 1-2 lines. Link relevant issues and PRs. -->
+## Summary
 
-## Claims
-
-<!-- State the accomplishments in a few concrete bullets: speedups, feature support, bug fixes, etc. -->
+<!-- What the change does and why, in a few lines. Link related issues. -->
 
 ## Validation
 
-<!-- Show evidence that the claims are met by this change, and steps to reproduce validations. -->
+<!-- Commands you ran and their results: tests, GPUs used, before/after numbers for performance claims. -->
 
-## Details
+## Checklist
 
-<!-- Explain motivation, design decisions, root cause, tradeoffs, and limitations concisely. Link or collapse lengthy supporting material. -->
-
----
-
-<details>
-<summary> Pull Request Checklist </summary>
-
-- [ ] I used vLLM's `/pr-checklist` skill. (Mandatory for agents, optional for humans).
-- [ ] AI assistance was used during the creation of this PR.
-
-- [ ] **Design Fit:** Minimizes impact on core components, reuses existing functionality, and justifies added complexity.
-- [ ] **Testing and Validation:** Validates the change and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.
-- [ ] **Code Quality and Style:** Keeps code and comments clear and concise, and updates relevant documentation and examples.
-- [ ] **Pull Request Contents:** Includes a brief summary and relevant links, supports claims with evidence, explains root causes and implementation trade-offs, and follows the contributing guide.
-</details>
-
-**BEFORE SUBMITTING, PLEASE READ <https://docs.vllm.ai/en/latest/contributing>** (anything written below this line will be removed by GitHub Actions)
+- [ ] `pre-commit run --files <changed files>` passes.
+- [ ] Every commit is signed off (`git commit -s`, Developer Certificate of Origin), as in upstream vLLM.
