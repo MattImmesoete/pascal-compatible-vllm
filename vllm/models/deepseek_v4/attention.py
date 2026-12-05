@@ -149,6 +149,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # bf16 / per-tensor fp8 KV row. Backends can override the instance hook when
     # a single attention class dispatches across arch-specific layouts.
     use_fp8_ds_mla_layout: ClassVar[bool] = True
+    # Element type of a plain-row cache when the cache dtype is not fp8; GPUs
+    # without native BF16 override it.
+    plain_row_dtype: ClassVar[torch.dtype] = torch.bfloat16
+    compressor_cls: ClassVar[type[DeepseekCompressor]] = DeepseekCompressor
+    # False for layers that run none of the kernels warmed up below.
+    register_jit_warmups: ClassVar[bool] = True
     # Prefill is processed in fixed-size chunks; this bounds the bf16 kv-gather
     # workspace allocated in _forward_prefill and is also read by the dummy-run
     # path to pre-reserve that workspace.
@@ -341,6 +347,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
             self._uses_fp8_ds_mla_layout(), cache_config.cache_dtype, cache_config
         )
+        if self.kv_cache_torch_dtype == torch.bfloat16:
+            self.kv_cache_torch_dtype = self.plain_row_dtype
 
         self.swa_cache_layer = DeepseekV4SWACache(
             head_dim=self.head_dim,
@@ -363,7 +371,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # attention setup above so its KV-cache prefix (self.prefix) is set.
         self.compressor = None
         if self.compress_ratio > 1:
-            self.compressor = DeepseekCompressor(
+            self.compressor = self.compressor_cls(
                 vllm_config=vllm_config,
                 compress_ratio=self.compress_ratio,
                 hidden_size=self.hidden_size,
@@ -373,7 +381,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 k_cache_prefix=self.prefix,
             )
 
-        if vllm_config.kernel_config.enable_jit_warmup:
+        if self.register_jit_warmups and vllm_config.kernel_config.enable_jit_warmup:
             from vllm.v1.attention.backends.mla.sparse_swa import (
                 _COMPUTE_PREFILL_METADATA_KERNEL,
                 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL,

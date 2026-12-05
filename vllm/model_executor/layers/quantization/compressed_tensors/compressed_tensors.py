@@ -74,6 +74,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
+from vllm.utils.pascal_capability import is_pascal_dp4a_family
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
@@ -121,7 +122,14 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 70
+        # 70 -> 61 on the Pascal cc 6.1 family only (R27-B; every other device keeps
+        # the upstream 70): admit the Pascal cc 6.1 family for the
+        # compressed-tensors W8A8Int8 recipe backed by the dp4a dense GEMM
+        # (the experts_int8_pascal.py gate pattern).  This startup gate is
+        # only a lower bound; each scheme's own get_min_capability() and
+        # the int8 kernel selection still reject unsupported combinations
+        # by name.
+        return 61 if is_pascal_dp4a_family() else 70
 
     def get_name(self) -> QuantizationMethods:
         return "compressed-tensors"

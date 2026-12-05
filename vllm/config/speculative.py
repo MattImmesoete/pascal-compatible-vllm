@@ -1099,6 +1099,15 @@ class SpeculativeConfig:
         target via ``functools.partial`` over a module-referenceable static
         method instead.
         """
+        if isinstance(target_hf_overrides, dict):
+            from vllm.model_executor.layers.quantization.pascal_gguf.entry import (
+                PATH_KEY,
+                DraftConfigOverride,
+            )
+
+            if gguf_path := target_hf_overrides.get(PATH_KEY):
+                # a Pascal GGUF served by path: the draft config is read from that file
+                return DraftConfigOverride(gguf_path)
         if not callable(target_hf_overrides):
             return SpeculativeConfig.hf_config_override
 

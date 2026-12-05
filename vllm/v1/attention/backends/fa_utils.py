@@ -21,11 +21,27 @@ _ROCM_FLASH_ATTN_AVAILABLE = False
 
 if current_platform.is_cuda():
     from vllm._custom_ops import reshape_and_cache_flash
-    from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
-        compile_flash_attn_varlen_func_from_specs,
-        flash_attn_varlen_func,
-        get_scheduler_metadata,
-    )
+
+    try:
+        from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
+            compile_flash_attn_varlen_func_from_specs,
+            flash_attn_varlen_func,
+            get_scheduler_metadata,
+        )
+    except ImportError:
+        # FlashAttention ships SM80+/SM90-only kernels, so its extensions are
+        # not built for older architectures. Downstream code already treats a
+        # missing FlashAttention as "no FA version" via this ImportError.
+        compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
+
+        def _flash_attn_unavailable(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            raise ImportError(
+                "FlashAttention is not available on this platform; use a "
+                "non-FlashAttention attention backend instead."
+            )
+
+        flash_attn_varlen_func = _flash_attn_unavailable  # type: ignore[assignment]
+        get_scheduler_metadata = _flash_attn_unavailable  # type: ignore[assignment]
 
 elif current_platform.is_xpu():
     from vllm import _custom_ops as ops

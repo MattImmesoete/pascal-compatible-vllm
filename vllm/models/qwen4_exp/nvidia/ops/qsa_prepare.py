@@ -82,8 +82,11 @@ def _norm_rope(
 
 @triton.jit
 def _to_dst_dtype(x, dst, scale):
-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+    """Round like the unfused path (to the destination's 16-bit float; to BF16
+    ahead of an FP8 destination), then scale for an FP8 destination."""
     out_ty = dst.dtype.element_ty
+    if out_ty == tl.float16:
+        return x.to(tl.float16)
     x = x.to(tl.bfloat16)
     if out_ty == tl.float8e4nv:
         x = x.to(tl.float32) / scale
@@ -201,8 +204,15 @@ def _qsa_prepare_kernel(
         x2 = tl.load(src + HALF + rot).to(tl.float32)
         w1 = tl.load(weight_ptr + rot).to(tl.float32) + 1.0
         w2 = tl.load(weight_ptr + HALF + rot).to(tl.float32) + 1.0
-        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
-        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
+        # RoPE input rounding follows the model dtype (the dtype of Q/K/V).
+        x1 = x1 * inv_rms * w1
+        x2 = x2 * inv_rms * w2
+        if main_qkv_ptr.dtype.element_ty == tl.float16:
+            x1 = x1.to(tl.float16).to(tl.float32)
+            x2 = x2.to(tl.float16).to(tl.float32)
+        else:
+            x1 = x1.to(tl.bfloat16).to(tl.float32)
+            x2 = x2.to(tl.bfloat16).to(tl.float32)
         pos = tl.load(pos_ptr + token * pos_stride_token).to(tl.int64)
         if IS_2D_POSITIONS:
             pos_h = tl.load(pos_ptr + pos_stride_axis + token * pos_stride_token)
@@ -359,14 +369,23 @@ def _qsa_prepare_kernel(
             source_valid = tl.where(
                 source_in_chunk, source_tokens_valid, state_block_valid
             )
-            source = tl.load(
+            # Keep the loaded dtype: the pooling below rounds to it.
+            raw = tl.load(
                 source_base + dims[None, :],
                 mask=valid & source_valid[:, None],
                 other=0.0,
-            ).to(tl.float32)
-            # Match the unfused path's BF16 pooled tensor before RMSNorm.
+            )
+            source = raw.to(tl.float32)
+            # Round the pooled group once, to the key dtype, matching
+            # _compress_qsa_groups_kernel in ops/qsa.py: that accumulates in
+            # fp32 and stores the quotient unrounded into a buffer of
+            # `raw_keys.dtype`, so it rounds to the input dtype, not to bf16.
+            # The `.to(tl.bfloat16)` this replaces agreed with the unfused path
+            # for bf16 and rounded more coarsely for anything else. bf16 codegen
+            # is unchanged, sm_61 and sm_86 alike; see
+            # a PTX inspection of the pre-indexer dtype path.
             pooled = (
-                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(raw.dtype).to(tl.float32)
             )
 
             first_position = end_position - (COMPRESS_RATIO - 1)

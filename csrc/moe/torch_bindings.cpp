@@ -67,6 +67,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "                     Tensor !lora_ids,"
       "                     Tensor? maybe_expert_map) -> () ");
 #ifndef USE_ROCM
+#ifdef VLLM_MOE_WNA16
   m.def(
       "moe_wna16_gemm(Tensor input, Tensor! output, Tensor b_qweight, "
       "Tensor b_scales, Tensor? b_qzeros, "
@@ -74,6 +75,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "Tensor expert_ids, Tensor num_tokens_post_pad, "
       "int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, "
       "int bit) -> Tensor");
+#endif
 
   m.def(
       "moe_wna16_marlin_gemm(Tensor! a, Tensor? c_or_none,"
@@ -147,7 +149,9 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
          TORCH_BOX(&batched_moe_align_block_size));
   m.impl("moe_lora_align_block_size", TORCH_BOX(&moe_lora_align_block_size));
 #ifndef USE_ROCM
+#ifdef VLLM_MOE_WNA16
   m.impl("moe_wna16_gemm", TORCH_BOX(&moe_wna16_gemm));
+#endif
   m.impl("shuffle_rows", TORCH_BOX(&shuffle_rows));
   m.impl("grouped_topk", TORCH_BOX(&grouped_topk));
 #endif

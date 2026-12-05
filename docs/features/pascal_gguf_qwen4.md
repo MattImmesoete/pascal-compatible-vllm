@@ -1,0 +1,84 @@
+# Qwen4-35B-A3B on Pascal GPUs (GGUF)
+
+This page covers serving **Qwen4-35B-A3B** (a 40-layer, 256-expert mixture-of-experts model with linear and sparse
+attention) from a quantized GGUF file on NVIDIA **Pascal** cards (compute capability 6.1: Tesla P40, GTX 10-series,
+Titan Xp). The validated file is Unsloth's `UD-Q4_K_XL` GGUF (two shards); installation: [Pascal install](pascal_install.md).
+
+Status: **experimental**. Tested on two Tesla P40 (pipeline parallel) and on one Tesla P40. Other cards and other
+quantizations were not run.
+
+## Launch
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+# two 24 GB cards: every expert stays on the GPUs
+vllm serve /path/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --tokenizer Qwen/Qwen4-35B-A3B -pp 2 --max-model-len 32768 \
+    --reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice
+# one 24 GB card: the same without -pp 2
+```
+
+As with any GGUF in vLLM, the model is the first shard and `--tokenizer` is the base model (a Hugging Face repo id or a
+local download). Weights and model configuration come from the GGUF; tokenizer, chat protocol and generation defaults
+from the base model. No remote code runs: prompts are rendered by Qwen's own Python chat protocol (vendored), so a
+control marker typed inside a message stays text. The GGUF holds the language model only (no vision).
+
+* `--reasoning-parser qwen4` returns the think block as `reasoning`. Thinking is controlled with `reasoning_effort`:
+  the request's `reasoning_effort` takes the OpenAI values (`none`, `minimal`, `medium` and `max` map to Qwen's `off`,
+  `low`, `high` and `xhigh`; `low`, `high` and `xhigh` are the same in both), and Qwen's own values can be passed in
+  `chat_template_kwargs` (`{"reasoning_effort": "off"}`). Earlier assistant turns keep their thinking when sent back in the `reasoning` field.
+* `--tool-call-parser qwen4` with `--enable-auto-tool-choice` returns tool calls with arguments typed by the schema.
+* Speculative decoding with the GGUF's built-in MTP head (experimental):
+  `--speculative-config '{"method": "mtp", "num_speculative_tokens": 1}'`, optionally with
+  `"num_speculative_tokens_per_batch_size": [[1, 4, 1], [5, 32, 0]]` to stop drafting at larger batches. It speeds up one
+  to four concurrent requests; for multi-user hosting leave it off (the draft model still runs each step, and each
+  request holds more KV cache).
+
+### Engine arguments set by default
+
+Applied only when not given on the command line:
+
+| Argument | Default | Why |
+| --- | --- | --- |
+| `--no-enable-prefix-caching` | prefix caching off | not supported by this path's attention caches |
+| `--max-num-batched-tokens` | 512 with `-pp` > 1; vLLM's own value on one card | chunks of one prompt overlap across pipeline stages |
+| compilation | mode `NONE`, CUDA graphs `FULL_DECODE_ONLY` | the decode graph is split at host-driven expert calls |
+| `--language-model-only` | on | the GGUF has no vision tower |
+| `NCCL_P2P_DISABLE=1` | multi-GPU with a Pascal card | peer-to-peer copies between P40s return zeros |
+
+### Expert placement
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PASCAL_GGUF_CACHE_SLOTS` | `auto` | Expert slots per layer on each card. `auto`: every expert when they all fit (two 24 GB cards), then the whole MoE runs inside the decode CUDA graph; otherwise as many as fit, up to `PASCAL_GGUF_PARTIAL_SLOTS`. A number (or `a,b`, one per card) fixes it. |
+| `PASCAL_GGUF_PARTIAL_SLOTS` | `96` | Cap of `auto` when not every expert fits. One 24 GB card: 96 of 256 leaves about 8.5 GiB of KV cache; more slots decode faster and leave less KV cache (128: about 4.4 GiB). |
+| `PASCAL_GGUF_PIN_MMAP` | off | `1`: registers the GGUF's expert pages (about 20 GiB, already in the page cache) with the driver so cache misses are copied straight to the card. Faster on one card (one P40: 22.4 -> 26.4 tokens/s at one request); keeps those pages locked in RAM. |
+
+The other variables this architecture sets (`python -m vllm.model_executor.layers.quantization.pascal_gguf.defaults`)
+are the validated reference configuration and need no change.
+
+## Correctness
+
+Teacher-forced log-probabilities on three prompts (392, 399 and 2,999 positions) against llama.cpp run with exact
+(fp32, reference-order) arithmetic on the same GGUF: mean absolute difference 0.158 / 0.083 / 0.087 with two P40s, and
+0.160 / 0.082 / 0.089 with one. llama.cpp's own default arithmetic scores 0.170 on the first prompt against the same
+reference. Speculative (MTP) decoding is as close to the reference as plain decoding. All expert kernels of this path are
+bit-identical to each other.
+
+## Performance
+
+Two Tesla P40 (250 W, PCIe 3.0 x16 + x8), `-pp 2`, against llama.cpp with the same memory reservations: 185 output
+tokens/s at 32 concurrent requests (llama.cpp 145), 37.7 tokens/s for one request (llama.cpp 43.9), about 1,000 prompt
+tokens/s of prefill under load. Full results, setup and method: [Performance on Pascal GPUs](pascal_performance.md).
+One-card figures will follow.
+
+## Requirements and limits
+
+* Two 24 GB Pascal cards hold every expert. One card caches part of them and reads the rest from host RAM over PCIe:
+  speed then depends on the PCIe link.
+* Host RAM: the GGUF (about 24 GiB) is read through the page cache; with `PASCAL_GGUF_PIN_MMAP=1` the expert pages stay
+  locked.
+* Measured context: a 57k-token prompt with `--max-model-len 65536` (two P40s).
+* Prefix caching is not supported.
+* With the transformers versions used here, start-up logs "Error parsing config ... qwen4_moe" while reading the base
+  model's own `config.json` (the tokenizer loader tries it); this is harmless.

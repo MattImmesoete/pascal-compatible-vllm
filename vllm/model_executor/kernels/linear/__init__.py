@@ -208,6 +208,9 @@ from vllm.model_executor.kernels.linear.scaled_mm.humming import (
 from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
     MarlinFP8ScaledMMLinearKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.pascal_dp4a import (
+    PascalDP4AInt8ScaledMMLinearKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
     BlockWiseTorchFP8ScaledMMLinearKernel,
     ChannelWiseTorchFP8ScaledMMLinearKernel,
@@ -431,6 +434,10 @@ def _resolve_backend_kernels(
 _POSSIBLE_INT8_KERNELS: dict[PlatformEnum, list[type[Int8ScaledMMLinearKernel]]] = {
     PlatformEnum.CPU: [ZentorchInt8ScaledMMLinearKernel, CPUInt8ScaledMMLinearKernel],
     PlatformEnum.CUDA: [
+        # Pascal (cc 6.1) dp4a dense W8A8: FIRST so cc 6.1 never lands on the
+        # int8 tl.dot Triton kernel (documented cc >= 7.5).  On cc >= 70 its
+        # is_supported() rejects and the existing order applies unchanged.
+        PascalDP4AInt8ScaledMMLinearKernel,
         CutlassInt8ScaledMMLinearKernel,
         TritonInt8ScaledMMLinearKernel,
         HummingInt8ScaledMMLinearKernel,

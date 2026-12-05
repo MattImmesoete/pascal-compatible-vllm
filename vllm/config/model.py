@@ -92,6 +92,8 @@ TokenizerMode = Literal[
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
+    "ernie5_5",
+    "qwen4",
     "inkling",
     "kimi_k3",
     "cohere",
@@ -749,6 +751,15 @@ class ModelConfig:
                 self.tokenizer_mode = "deepseek_v4"
             elif arch == "DeepseekV41ForCausalLM":
                 self.tokenizer_mode = "deepseek_v41"
+            elif arch == "Ernie5_5_MoeForCausalLM":
+                self.tokenizer_mode = "ernie5_5"
+            elif arch in (
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4MoeForCausalLM",
+            ) and _is_qwen4_tokenizer_source(self.tokenizer, self.tokenizer_revision):
+                self.tokenizer_mode = "qwen4"
             elif arch in ("InklingForCausalLM", "InklingForConditionalGeneration"):
                 self.tokenizer_mode = "inkling"
 
@@ -2664,3 +2675,9 @@ def _get_and_verify_max_len(
                     f"the env var VLLM_ALLOW_LONG_MAX_MODEL_LEN=1. {warning}"
                 )
     return int(max_model_len)
+
+
+def _is_qwen4_tokenizer_source(source: str, revision: str | None) -> bool:
+    from vllm.tokenizers.qwen4 import is_qwen4_tokenizer_source
+
+    return is_qwen4_tokenizer_source(source, revision)

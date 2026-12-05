@@ -22,6 +22,9 @@ ALLOWED_FILES = {
     "vllm/distributed/weight_transfer/ipc_engine.py",
     "vllm/distributed/weight_transfer/sharded_rdt_engine.py",
     "tests/distributed/test_packed_tensor.py",
+    # Pascal GGUF path: CUDA-only kernels and per-device sizing
+    "vllm/model_executor/layers/quantization/pascal_gguf/",
+    "tests/quantization/pascal_gguf/",
 }
 
 

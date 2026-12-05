@@ -48,6 +48,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "cohere_command_reasoning_parser",
         "CohereCommand4ReasoningParser",
     ),
+    "ernie5": (
+        "ernie5_5_reasoning_parser",
+        "Ernie5ParserReasoningAdapter",
+    ),
     "ernie45": (
         "ernie45_reasoning_parser",
         "Ernie45ReasoningParser",
@@ -155,6 +159,13 @@ _REASONING_PARSERS_TO_REGISTER = {
     "qwen3": (
         "qwen3_engine_reasoning_parser",
         "Qwen3ParserReasoningAdapter",
+    ),
+    # Qwen4 (recipe flag `--reasoning-parser qwen4`): the same <think>...</think>
+    # framing, with the generation prompt opening the think block; also honours
+    # Qwen4's reasoning_effort="off" in chat_template_kwargs
+    "qwen4": (
+        "qwen3_engine_reasoning_parser",
+        "Qwen4ParserReasoningAdapter",
     ),
     "seed_oss": (
         "seed_oss_engine_reasoning_parser",

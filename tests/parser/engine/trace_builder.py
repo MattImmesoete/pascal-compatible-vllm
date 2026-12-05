@@ -46,6 +46,7 @@ from vllm.parser.engine.registered_adapters import (
     NemotronV3Parser,
     Plamo3Parser,
     Qwen3Parser,
+    Qwen4Parser,
     SeedOssParser,
     Step3p5Parser,
 )
@@ -1343,6 +1344,7 @@ _BUILDERS: dict[str, Any] = {
     "glm47_moe": _build_glm47_moe,
     "kimi_k2": _build_kimi_k2,
     "qwen3": _build_qwen3,
+    "qwen4": functools.partial(_build_qwen3, name="qwen4", parser_cls=Qwen4Parser),
     "mimo": _build_mimo,
     "step3p5": _build_step3p5,
     "inkling": _build_inkling,

@@ -629,6 +629,15 @@ def dispatch_unquantized_gemm(
 
     backend_spec = _FLASHINFER_BF16_BACKENDS.get(linear_backend)
     if backend_spec is None:
+        from vllm.model_executor.kernels.linear import pascal_skinny_gemm as _skinny
+        from vllm.utils.pascal_capability import pascal_default_on
+
+        if pascal_default_on(_skinny.SKINNY_GEMM_ENV):
+            # sm_61 counterpart of ROCm's wvSplitK skinny path (D4-3 L2). Load the
+            # JIT extension here, at dispatch time, so its first use can never happen
+            # inside a CUDA-graph capture.
+            _skinny._load_ext()
+            return _skinny.pascal_unquantized_gemm
         return default_unquantized_gemm
 
     if not backend_spec.is_supported():

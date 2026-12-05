@@ -1,0 +1,18 @@
+chart,metric,x,vllm,llama_cpp,unit
+decode,total output throughput,1,36.3,42.4,tok/s
+decode,total output throughput,2,59.7,65.0,tok/s
+decode,total output throughput,4,99.5,89.3,tok/s
+decode,total output throughput,8,133.0,104.2,tok/s
+decode,total output throughput,16,155.3,125.3,tok/s
+decode,total output throughput,32,184.9,144.9,tok/s
+prefill,prompt throughput,1 × 2k,808,1070,tok/s
+prefill,prompt throughput,1 × 4k,894,1206,tok/s
+prefill,prompt throughput,1 × 8k,933,1235,tok/s
+prefill,prompt throughput,4 × 4k,1000,975,tok/s
+prefill,prompt throughput,8 × 4k,1005,852,tok/s
+mtp,total output throughput,1,53.8,55.9,tok/s
+mtp,total output throughput,2,74.0,76.1,tok/s
+mtp,total output throughput,4,105.0,95.7,tok/s
+mtp,total output throughput,8,129.3,117.4,tok/s
+mixed,total throughput,16,517,427,tok/s
+mixed,mean TTFT,16,8.7,20.3,s

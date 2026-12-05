@@ -1,0 +1,16 @@
+vLLM for Pascal GPUs (unofficial fork of vLLM, https://github.com/vllm-project/vllm)
+Copyright contributors to the vLLM project. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This fork adds support for NVIDIA Pascal GPUs (compute capability 6.1) and GGUF serving of Qwen4 and ERNIE 5.5.
+It includes or adapts the following third-party code, each under the Apache License, Version 2.0:
+
+* vllm/third_party/qwen4_encoding.py: Qwen4 chat protocol encoder, vendored unmodified from
+  https://huggingface.co/Qwen/Qwen4-35B-A3B (encoding_qwen4.py, revision 849378c8db0d4537b7c6731738147378729d8920).
+* vllm/third_party/ernie5_5_encoding.py: ERNIE 5.5 chat protocol encoder by Baidu, vendored unmodified from
+  https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview (encoding_ernie.py, revision
+  ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe).
+* vllm/models/ernie5_5/, vllm/transformers_utils/configs/ernie5_5.py, vllm/parser/ernie5_5.py,
+  vllm/tokenizers/ernie5_5.py and vllm/renderers/segment_chat.py: adapted (modified) from Baidu's vLLM-ERNIE
+  plugin, https://github.com/baidu/vLLM-ERNIE (commit ba322a5).
+
+The Pascal-patched Triton this fork requires is distributed separately (https://github.com/MattImmesoete/triton-pascal).

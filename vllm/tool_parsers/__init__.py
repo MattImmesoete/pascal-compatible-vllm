@@ -54,6 +54,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "cohere_command_tool_parser",
         "CohereCommand4ToolParser",
     ),
+    "ernie5": (
+        "ernie5_5_tool_parser",
+        "Ernie5ToolParser",
+    ),
     "ernie45": (
         "ernie45_tool_parser",
         "Ernie45ToolParser",
@@ -202,6 +206,14 @@ _TOOL_PARSERS_TO_REGISTER = {
         "Hermes2ProToolParser",
     ),
     "qwen3_xml": (
+        "qwen3_engine_tool_parser",
+        "Qwen3EngineToolParser",
+    ),
+    # Qwen4 (recipe flag `--tool-call-parser qwen4`): the Qwen3-Coder XML tool-call
+    # format
+    # (<tool_call><function=...><parameter=...>), as Qwen's own qwen4_detector.py parses
+    # it
+    "qwen4": (
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
     ),

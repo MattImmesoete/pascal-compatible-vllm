@@ -220,7 +220,15 @@ class ApplyRotaryEmb(CustomOp):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        from vllm.vllm_flash_attn.layers.rotary import apply_rotary_emb
+        try:
+            from vllm.vllm_flash_attn.layers.rotary import apply_rotary_emb
+        except ImportError:
+            # FlashAttention's extensions are not built on architectures where
+            # its SM80+/SM90-only kernels cannot run. forward_static is the
+            # same math forward_native uses.
+            return self.forward_static(
+                x, cos, sin, self.is_neox_style, self.enable_fp32_compute
+            )
 
         x, cos, sin, origin_shape, origin_dtype = self._pre_process(x, cos, sin)
 

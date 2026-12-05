@@ -19,6 +19,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.utils.pascal_capability import (
+    is_pascal_sm61,
+    pascal_int_override,
+    pascal_opt_in,
+)
 from vllm.utils.torch_utils import get_dtype_size, is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -49,9 +54,255 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 
+# The Pascal SDPA opt-ins are honoured only on the exact sm_61 device (finding
+# F5): on any other GPU the flags are False at the source, so neither the fast
+# paths nor the metadata builder's `pascal_fresh_cu`/`pascal_plan` work runs.
+_PASCAL_ATTN_SDPA = pascal_opt_in("PASCAL_ATTN_SDPA")
+_PASCAL_SDPA_CALLS = 0  # observability: SDPA fast-path invocations
+
+
+def _pascal_fresh_cu(query_start_loc_cpu, seq_lens_cpu, num_reqs):
+    """Token offsets of the batch if every sequence is a fresh prefill.
+
+    ``seq_len >= query_len`` always, so ``seq_lens_cpu`` may be an upper bound:
+    equality with the query length proves the sequence has no cached context.
+
+    Returns:
+        The ``num_reqs + 1`` cumulative offsets, or None if any sequence has
+        context beyond its queries (decode, cached prefix, later chunk).
+    """
+    qsl = query_start_loc_cpu[: num_reqs + 1]
+    if bool(((qsl[1:] - qsl[:-1]) == seq_lens_cpu[:num_reqs]).all()):
+        return tuple(qsl.tolist())
+    return None
+
+
+def _pascal_features_ok(impl, attn_metadata, query) -> bool:
+    """Attention features the fp32 SDPA paths implement exactly.
+
+    Plain causal softmax attention (no sinks, ALiBi, sliding window,
+    soft-capping, multimodal prefix ranges, R-SWA, or a quantized KV format
+    other than int8 per-token-head), fp16 activations, a head size the cutlass kernel handles, and sm<70.
+    """
+    return bool(
+        query.dtype == torch.float16
+        and impl.head_size % 8 == 0
+        and impl.sinks is None
+        and impl.alibi_slopes is None
+        and impl.sliding_window == (-1, -1)
+        and not impl.logits_soft_cap
+        and impl._kv_quant_mode in _PASCAL_SDPA_KV_MODES
+        and attn_metadata.causal is True
+        and attn_metadata.mm_prefix_range_tensor is None
+        and attn_metadata.rswa_prefix_lens is None
+        # Exactly the part the fp32 SDPA paths are tuned on (Pascal selection
+        # requires capability (6, 1) EXACTLY). A platform that cannot report a
+        # capability is False, not an AttributeError.
+        and is_pascal_sm61()
+        # Never inside CUDA-graph capture: both SDPA paths loop in Python over a
+        # per-batch plan (offsets, context lengths, block rows) built on the
+        # host, so a captured graph would replay the capture batch's geometry.
+        # Multi-token uniform batches are captured with speculative decoding
+        # (query length 1 + k): those graphs record the graph-safe unified
+        # kernel instead (D4-1: MTP verify steps attended with stale geometry).
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _pascal_sdpa_eligible(impl, attn_metadata, query) -> bool:
+    """Whether the fp32 SDPA fresh-prefill path is valid for this call.
+
+    Requires the opt-in flag, every sequence in the batch a fresh prefill whose
+    queries are its whole context (no cached prefix, so ``key``/``value`` of
+    this step are the full K/V; recorded by the metadata builder as
+    ``pascal_fresh_cu``) and the features of ``_pascal_features_ok``.
+    """
+    return bool(
+        _PASCAL_ATTN_SDPA
+        and attn_metadata.pascal_fresh_cu is not None
+        and _pascal_features_ok(impl, attn_metadata, query)
+    )
+
+
+def _pascal_sdpa_prefill(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    scale: float,
+) -> None:
+    """Fresh single-sequence causal prefill on sm<70 via fp32 SDPA.
+
+    fp16 FMA runs at 1/64 of the fp32 rate on Pascal and the Triton unified
+    kernel reaches ~0.4 TFLOPS there; the cutlass memory-efficient kernel in
+    fp32 reaches ~4.
+
+    Args:
+        query: [T, num_heads, head_size] fp16.
+        key: [T, num_kv_heads, head_size] fp16.
+        value: [T, num_kv_heads, head_size] fp16.
+        output: [T, num_heads, head_size], written in place.
+        scale: softmax scale.
+    """
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    global _PASCAL_SDPA_CALLS
+    _PASCAL_SDPA_CALLS += 1
+    rep = query.shape[1] // key.shape[1]
+    q = query.transpose(0, 1).unsqueeze(0).float()
+    k = key.transpose(0, 1).unsqueeze(0).float().repeat_interleave(rep, 1)
+    v = value.transpose(0, 1).unsqueeze(0).float().repeat_interleave(rep, 1)
+    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+        o = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, is_causal=True, scale=scale
+        )
+    output.copy_(o[0].transpose(0, 1))
+
+
+_PASCAL_SDPA_KV_MODES = (KVQuantMode.NONE, KVQuantMode.INT8_PER_TOKEN_HEAD)
+_PASCAL_ATTN_CACHED = pascal_opt_in("PASCAL_ATTN_CACHED")
+# Malformed values fall back to the default instead of breaking this module's
+# import (finding F5: import-time int() parse hazard).
+_PASCAL_CACHED_TILE_BLOCKS = pascal_int_override("PASCAL_CACHED_TILE_BLOCKS", 8)
+_PASCAL_CACHED_CALLS = 0  # observability: continuation segments served by SDPA
+_PASCAL_FALLBACK_CALLS = 0  # observability: multi-token batches left to Triton
+
+
+def _pascal_prefill_plan(query_start_loc_cpu, seq_lens_cpu, num_reqs):
+    """Split a mixed batch into a leading decode run and prefill segments.
+
+    Args:
+        query_start_loc_cpu: cumulative query offsets (CPU).
+        seq_lens_cpu: exact per-request context + query length (CPU).
+        num_reqs: number of real requests.
+
+    Returns:
+        ``(num_decodes, segments)`` where ``num_decodes`` leading requests have
+        one query token each and ``segments`` lists ``(req, lo, hi, ctx)`` for
+        the remaining requests (``ctx`` = tokens already in the KV cache), or
+        None if the batch is inconsistent.
+    """
+    qsl = query_start_loc_cpu[: num_reqs + 1].tolist()
+    sl = seq_lens_cpu[:num_reqs].tolist()
+    num_decodes = 0
+    while num_decodes < num_reqs and qsl[num_decodes + 1] - qsl[num_decodes] == 1:
+        num_decodes += 1
+    segments = []
+    for r in range(num_decodes, num_reqs):
+        ctx = sl[r] - (qsl[r + 1] - qsl[r])
+        if ctx < 0:
+            return None
+        segments.append((r, qsl[r], qsl[r + 1], ctx))
+    return num_decodes, tuple(segments)
+
+
+def _pascal_cached_eligible(impl, attn_metadata, query) -> bool:
+    """Whether the cached-context SDPA path may serve this call.
+
+    Same feature restrictions as ``_pascal_sdpa_eligible`` plus the opt-in
+    ``PASCAL_ATTN_CACHED`` flag and a plan recorded by the metadata builder.
+    """
+    return bool(
+        _PASCAL_ATTN_CACHED
+        and attn_metadata.pascal_plan is not None
+        and _pascal_features_ok(impl, attn_metadata, query)
+    )
+
+
+def _sdpa_lse(q, k, v, scale, causal):
+    """fp32 memory-efficient attention returning ``(out, logsumexp)``."""
+    o, lse, _, _ = torch.ops.aten._scaled_dot_product_efficient_attention(
+        q, k, v, None, True, 0.0, causal, scale=scale
+    )
+    return o, lse[..., : q.shape[2]]
+
+
+def _lse_merge(o_acc, lse_acc, o, lse):
+    """Combine two softmax partials over disjoint key sets (in place on acc)."""
+    m = torch.maximum(lse_acc, lse)
+    w_acc = torch.exp(lse_acc - m)
+    w = torch.exp(lse - m)
+    denom = w_acc + w
+    o_acc.mul_((w_acc / denom).unsqueeze(-1)).add_(o * (w / denom).unsqueeze(-1))
+    return m + torch.log(denom)
+
+
+def _gather_pages(cache, scale_cache, blocks, head_size):
+    """Pages ``blocks`` as [tokens, num_kv_heads, head_size]; int8 is dequantized."""
+    pages = cache[blocks][..., :head_size]
+    if scale_cache is not None:
+        pages = pages.float() * scale_cache[blocks].unsqueeze(-1)
+    return pages.reshape(-1, pages.shape[-2], head_size)
+
+
+def _pascal_cached_prefill(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_row: torch.Tensor,
+    ctx: int,
+    output: torch.Tensor,
+    scale: float,
+    tile_blocks: int,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
+) -> None:
+    """Prefill chunk that attends to ``ctx`` cached tokens plus itself (fp32).
+
+    The chunk's queries see every cached key (no mask) and the chunk's own keys
+    causally.  Both parts use the memory-efficient kernel and are merged with
+    their log-sum-exps, so the result equals one causal softmax over
+    ``ctx + T`` keys.  Cached keys are gathered and converted to fp32 in tiles
+    of ``tile_blocks`` pages: temporaries grow with the chunk and tile only,
+    never with the cached length.
+
+    Args:
+        query: [T, num_heads, head_size] fp16, the chunk's queries.
+        key: [T, num_kv_heads, head_size] fp16, the chunk's new keys.
+        value: [T, num_kv_heads, head_size] fp16.
+        key_cache: [num_blocks, block_size, num_kv_heads, head_size] view.
+        value_cache: same layout as ``key_cache``.
+        block_row: [max_blocks] int32 block table row of this request.
+        ctx: number of tokens of this request already in the cache.
+        output: [T, num_heads, head_size], written in place.
+        scale: softmax scale.
+        tile_blocks: cached pages processed per attention call.
+        k_scale_cache: [num_blocks, block_size, num_kv_heads] float32 per-token-
+            head scales when the cache holds int8 (``None`` for fp16 caches).
+        v_scale_cache: same layout as ``k_scale_cache``.
+    """
+    global _PASCAL_CACHED_CALLS
+    _PASCAL_CACHED_CALLS += 1
+    num_kv = key.shape[1]
+    rep = query.shape[1] // num_kv
+    block_size = key_cache.shape[1]
+    head_size = key.shape[-1]
+
+    def heads(x):
+        return x.transpose(0, 1).unsqueeze(0).float().repeat_interleave(rep, 1)
+
+    q = query.transpose(0, 1).unsqueeze(0).float()
+    acc, lse_acc = _sdpa_lse(q, heads(key), heads(value), scale, True)
+    for first in range(0, -(-ctx // block_size), tile_blocks):
+        start = first * block_size
+        n = min(tile_blocks * block_size, ctx - start)
+        blocks = block_row[first : first + -(-n // block_size)]
+        k = _gather_pages(key_cache, k_scale_cache, blocks, head_size)[:n]
+        v = _gather_pages(value_cache, v_scale_cache, blocks, head_size)[:n]
+        o, lse = _sdpa_lse(q, heads(k), heads(v), scale, False)
+        lse_acc = _lse_merge(acc, lse_acc, o, lse)
+    output.copy_(acc[0].transpose(0, 1))
+
+
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
-NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+# Malformed values fall back to the default instead of breaking this module's
+# import (finding F5: import-time int() parse hazard).
+NUM_PAR_SOFTMAX_SEGMENTS = pascal_int_override(
+    "PASCAL_ATTN_DECODE_SEGMENTS", 16
+)  # Number of parallel tiled softmax segments
 
 
 @dataclass
@@ -86,6 +337,11 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    # Per-sequence token offsets when EVERY sequence in the batch is a fresh
+    # prefill (query_len == seq_len); consumed by the Pascal SDPA fast path.
+    pascal_fresh_cu: tuple[int, ...] | None = None
+    # (num_decodes, ((req, lo, hi, ctx), ...)) for the cached-context SDPA path.
+    pascal_plan: tuple | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -254,6 +510,18 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.softmax_segm_expsum = self.softmax_segm_expsum.view(
                 -1, self.num_heads_q, segments
             )
+
+        if _PASCAL_ATTN_SDPA and max_query_len > 1:
+            sl = common_attn_metadata.seq_lens_cpu_upper_bound
+            if sl is None:
+                sl = common_attn_metadata.seq_lens.cpu()
+            attn_metadata.pascal_fresh_cu = _pascal_fresh_cu(
+                common_attn_metadata.query_start_loc_cpu, sl, num_reqs
+            )
+            if _PASCAL_ATTN_CACHED and attn_metadata.pascal_fresh_cu is None:
+                attn_metadata.pascal_plan = _pascal_prefill_plan(
+                    common_attn_metadata.query_start_loc_cpu, sl, num_reqs
+                )
 
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if mm_ranges is not None:
@@ -653,6 +921,56 @@ class TritonAttentionImpl(AttentionImpl):
         max_seqlen_q = attn_metadata.max_query_len
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
+
+        if _pascal_sdpa_eligible(self, attn_metadata, query):
+            cu = attn_metadata.pascal_fresh_cu
+            out3 = output[:num_actual_tokens].view(
+                num_actual_tokens, self.num_heads, self.head_size
+            )
+            for lo, hi in zip(cu[:-1], cu[1:]):
+                _pascal_sdpa_prefill(
+                    query[lo:hi], key[lo:hi], value[lo:hi], out3[lo:hi], self.scale
+                )
+            return output
+
+        if _pascal_cached_eligible(self, attn_metadata, query):
+            num_decodes, segments = attn_metadata.pascal_plan
+            out3 = output.view(output.shape[0], self.num_heads, self.head_size)
+            for req, lo, hi, ctx in segments:
+                if ctx == 0:
+                    _pascal_sdpa_prefill(
+                        query[lo:hi], key[lo:hi], value[lo:hi], out3[lo:hi], self.scale
+                    )
+                else:
+                    _pascal_cached_prefill(
+                        query[lo:hi],
+                        key[lo:hi],
+                        value[lo:hi],
+                        key_cache,
+                        value_cache,
+                        block_table[req],
+                        ctx,
+                        out3[lo:hi],
+                        self.scale,
+                        _PASCAL_CACHED_TILE_BLOCKS,
+                        k_scale_cache,
+                        v_scale_cache,
+                    )
+            if num_decodes == 0:
+                return output
+            # Leading decode rows still use the unified kernel, on their prefix.
+            num_actual_tokens = num_decodes
+            cu_seqlens_q = cu_seqlens_q[: num_decodes + 1]
+            seqused_k = seqused_k[:num_decodes]
+            block_table = block_table[:num_decodes]
+            max_seqlen_q = 1
+            if k_descale is not None:
+                k_descale = k_descale[:num_decodes]
+                v_descale = v_descale[:num_decodes]
+
+        if _PASCAL_ATTN_SDPA and max_seqlen_q > 1:
+            global _PASCAL_FALLBACK_CALLS
+            _PASCAL_FALLBACK_CALLS += 1
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
         num_par_softmax_segments = attn_metadata.num_par_softmax_segments

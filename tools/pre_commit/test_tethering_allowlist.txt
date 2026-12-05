@@ -53,6 +53,15 @@ tests/v1/ec_connector/integration/test_epd_correctness.py  # run_epd_correctness
 tests/v1/ec_connector/integration/test_nixl_failure.py  # 2-GPU + NIXL E/PD integration test (#55290); no Buildkite job collects ec_connector/integration/
 tests/v1/kv_connector/nixl_integration/test_disagg_accuracy.py  # run by intel_jobs/misc_intel.yaml's run_xpu_disagg_accuracy_test.sh, which names it via $EXP_ROOT (the script's own dir) - not statically resolvable
 
+# tests/models/ernie5_5/ - Pascal (sm_61) ERNIE 5.5 tests; the *_gpu files need a Pascal card and the CI pool has none
+tests/models/ernie5_5/test_blocks_gpu.py  # needs a Pascal GPU (PASCAL_GGUF_GPU_TESTS=1); no job has one
+tests/models/ernie5_5/test_mhc_kernels_gpu.py  # needs a Pascal GPU; no job has one
+tests/models/ernie5_5/test_ops.py  # reference-op tests for the Pascal ERNIE 5.5 path; no job targets tests/models/ernie5_5/
+tests/models/ernie5_5/test_pascal_rows_gpu.py  # needs a Pascal GPU; no job has one
+
+# tests/models/qwen4_exp/
+tests/models/qwen4_exp/test_qsa_tiebreak_cap.py  # Pascal QSA top-k tie-break test (needs a Pascal GPU); no job collects tests/models/qwen4_exp/
+
 # tests/platforms/
 tests/platforms/test_cpu.py  # CPU-only unit test; no job targets tests/platforms/
 

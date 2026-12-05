@@ -103,7 +103,7 @@ def eager_break_during_capture(fn: F) -> F:
         capture = BreakableCUDAGraphCapture.current()
         if capture is None:
             return fn(*args, **kwargs)
-        if not capture._capturing:
+        if not capture._capturing or not capture.break_decorated_ops:
             return fn(*args, **kwargs)
         if is_forward_context_available():
             mode = get_forward_context().cudagraph_runtime_mode
@@ -150,8 +150,19 @@ class BreakableCUDAGraphCapture:
     def is_active(cls) -> bool:
         return cls.current() is not None
 
-    def __init__(self, pool: Any | None = None) -> None:
+    def __init__(
+        self, pool: Any | None = None, *, break_decorated_ops: bool = True
+    ) -> None:
+        """
+        Args:
+            pool: CUDA graph memory pool shared by the segments.
+            break_decorated_ops: Whether functions decorated with
+                :func:`eager_break_during_capture` break out of this capture.
+                False records them into the graph, as a plain capture does; only
+                explicit :meth:`add_eager` callers then break.
+        """
         self.pool = pool
+        self.break_decorated_ops = break_decorated_ops
         self.segments: list[Callable[[], Any]] = []
         self._num_graphs: int = 0
         self._num_eager_breaks: int = 0

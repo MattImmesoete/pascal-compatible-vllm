@@ -2220,12 +2220,24 @@ class EngineArgs:
 
         current_platform.validate_environ(self.fail_on_environ_validation)
 
+        # A streamed-GGUF file given as the model: config and tokenizer come from
+        # --tokenizer, weights from the file (must precede the speculators probe,
+        # which reads `self.model` as a config).
+        from vllm.model_executor.layers.quantization.pascal_gguf.entry import (
+            apply_engine_defaults,
+            resolve_gguf_reference,
+        )
+
+        streamed_gguf = resolve_gguf_reference(self)
+
         # Check if the model is a speculator and override model/tokenizer/config
         # BEFORE creating ModelConfig, so the config is created with the target model
         # Skip speculator detection for cloud storage models (eg: S3, GCS) since
         # HuggingFace cannot load configs directly from S3 URLs. S3 models can still
         # use speculators with explicit --speculative-config.
-        if not is_cloud_storage(self.model):
+        # (a streamed-GGUF file is not a speculators checkpoint, and its --tokenizer
+        # repository may describe a model type transformers cannot parse)
+        if not is_cloud_storage(self.model) and not streamed_gguf:
             (self.model, self.tokenizer, self.speculative_config) = (
                 maybe_override_with_speculators(
                     model=self.model,
@@ -2243,6 +2255,7 @@ class EngineArgs:
         self.tokenizer = model_config.tokenizer
 
         self._check_feature_supported()
+        apply_engine_defaults(self, model_config)
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None

@@ -8,3 +8,8 @@ include tools/build_rust.py
 
 recursive-include cmake *
 recursive-include csrc *
+# Pascal JIT-compiled CUDA sources must be in the sdist so the
+# torch.utils.cpp_extension.load() based loaders can build them from a
+# source distribution (see setup.py package_data for the wheel equivalents).
+recursive-include vllm *.cu
+recursive-include vllm/model_executor/layers/quantization/pascal_gguf/profiles *.json *.md

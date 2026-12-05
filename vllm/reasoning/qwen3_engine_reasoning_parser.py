@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from vllm.parser.engine.registered_adapters import Qwen3ParserReasoningAdapter
+from vllm.parser.engine.registered_adapters import (
+    Qwen3ParserReasoningAdapter,
+    Qwen4ParserReasoningAdapter,
+)
 
-__all__ = ["Qwen3ParserReasoningAdapter"]
+__all__ = ["Qwen3ParserReasoningAdapter", "Qwen4ParserReasoningAdapter"]

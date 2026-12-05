@@ -1,0 +1,14 @@
+# Dependencies for NVIDIA Pascal GPUs (compute capability 6.1, e.g. Tesla P40 / GTX 10x0).
+# Pascal needs a CUDA 12 build: nvcc 13 has no sm_61 and vLLM's CMake drops 6.x from CUDA 12.8 on, so use a
+# CUDA 12.x toolkit below 12.8 and torch from the cu126 index:
+#   pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu126
+# plus the patched Triton 3.7.1 wheel (see docs/features/pascal_gguf_qwen4.md). The CUDA 13-only packages of
+# requirements/cuda.txt (flashinfer, cutlass-dsl[cu13], humming-kernels[cu13], tilelang, quack, tokenspeed, PyNvVideoCodec)
+# have no Pascal path and are left out.
+-r common.txt
+
+numba == 0.65.0 # Required for N-gram speculative decoding
+torch==2.13.0
+torchvision==0.28.0
+nvtx==0.2.15
+fastsafetensors >= 0.3.3

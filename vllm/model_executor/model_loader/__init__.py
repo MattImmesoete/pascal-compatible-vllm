@@ -123,6 +123,9 @@ def register_model_loader(load_format: str):
 def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
     """Get a model loader based on the load format."""
     load_format = load_config.load_format
+    if load_format == "pascal_gguf":
+        # Opt-in Qwen4Exp GGUF streaming loader; the import registers it.
+        import vllm.model_executor.layers.quantization.pascal_gguf.loader  # noqa: F401
     if load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
         raise ValueError(f"Load format `{load_format}` is not supported")
     return _LOAD_FORMAT_TO_MODEL_LOADER[load_format](load_config)

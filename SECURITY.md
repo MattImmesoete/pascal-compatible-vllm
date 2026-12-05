@@ -2,7 +2,11 @@
 
 ## Reporting security issues
 
-Please report security issues privately using [the vulnerability submission form](https://github.com/vllm-project/vllm/security/advisories/new).
+This repository is an unofficial fork of vLLM for Pascal GPUs. Report a security issue in code this fork adds or
+changes (the Pascal and GGUF paths, see NOTICE and docs/features/pascal_*) privately through this repository's
+**Security** tab ("Report a vulnerability"). Report issues that also affect upstream vLLM to the vLLM project using
+[its vulnerability submission form](https://github.com/vllm-project/vllm/security/advisories/new). The rest of this
+policy is upstream's and describes the vLLM project's process.
 
 ## Issue triage
 

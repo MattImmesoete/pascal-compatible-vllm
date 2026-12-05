@@ -15,6 +15,67 @@
 namespace {
 
 #ifndef USE_ROCM
+// Pascal (< sm_70) cannot provide the memory-order guarantee that persistent_topk's
+// cooperative inter-CTA barrier depends on, and it fails by returning wrong indices
+// rather than by erroring. Route those devices to the generic one-CTA-per-row decode
+// kernel, which does no cross-CTA synchronization at all. Modern GPUs keep the
+// existing path unchanged.
+//
+// get_device_prop() resolves the *current* device and caches properties per device, so
+// this must be called after the caller's DeviceGuard has selected the logits device --
+// and it must not read the process-global num_sms / max_smem_per_block statics below,
+// which are initialized once from whichever device got there first.
+bool use_per_row_fallback() {
+  return get_device_prop()->major < 7;
+}
+
+__global__ void clamp_lengths_kernel(const int32_t* __restrict__ lengths,
+                                     int32_t* __restrict__ out, int64_t numel,
+                                     int32_t bound) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < numel; i += stride) {
+    const int32_t len = lengths[i];
+    out[i] = len > 0 ? std::min(len, bound) : 0;
+  }
+}
+
+// persistent_topk clamps each row's length to min(stride, max_seq_len)
+// (persistent_topk.cuh); top_k_per_row_decode reads [0, length) and does not. Clamping
+// into a scratch copy preserves the guarantee the caller has always had, so a length
+// past the allocation cannot become an out-of-bounds read by way of this dispatch.
+void top_k_per_row_fallback(const torch::stable::Tensor& logits,
+                           const torch::stable::Tensor& lengths,
+                           torch::stable::Tensor& output, int64_t k,
+                           int64_t max_seq_len, const cudaStream_t stream) {
+  const int64_t num_rows = logits.size(0);
+  const int64_t stride = logits.stride(0);
+  const int32_t bound =
+      static_cast<int32_t>(std::min<int64_t>(stride, max_seq_len));
+
+  auto clamped = torch::stable::empty_like(lengths);
+  const int64_t numel = lengths.numel();
+  if (numel > 0) {
+    const int32_t blocks =
+        static_cast<int32_t>(std::min<int64_t>((numel + 255) / 256, 4096));
+    clamp_lengths_kernel<<<blocks, 256, 0, stream>>>(
+        lengths.const_data_ptr<int32_t>(), clamped.mutable_data_ptr<int32_t>(),
+        numel, bound);
+    cudaError_t err = cudaGetLastError();
+    STD_TORCH_CHECK(err == cudaSuccess, "length clamp failed: ",
+                    cudaGetErrorString(err));
+  }
+
+  // #54110's mapping. With 1-D lengths, next_n = 1 makes the kernel compute
+  // rowEnd = max(0, lengths[rowIdx]) -- per-row, matching persistent_topk. Any other
+  // next_n against 1-D lengths reads lengths[rowIdx / next_n], which is the wrong row.
+  const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
+  top_k_per_row_decode(logits, next_n, clamped, output, num_rows, stride,
+                       logits.stride(1), k);
+}
+#endif
+
+#ifndef USE_ROCM
 template <int TopK>
 void launch_persistent_topk(const torch::stable::Tensor& logits,
                             const torch::stable::Tensor& lengths,
@@ -279,6 +340,15 @@ void persistent_topk(const torch::stable::Tensor& logits,
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       logits.get_device_index());
+
+  // Device-dependent routing happens here, after the guard above has made the
+  // logits device current, so the capability lookup cannot observe whichever GPU
+  // happened to initialize CUDA first.
+  if (use_per_row_fallback()) {
+    top_k_per_row_fallback(logits, lengths, output, k, max_seq_len,
+                           get_current_cuda_stream());
+    return;
+  }
 
   if (k == 512) {
     launch_persistent_topk<512>(logits, lengths, output, workspace,

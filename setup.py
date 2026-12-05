@@ -1291,6 +1291,32 @@ def _is_xpu() -> bool:
     return VLLM_TARGET_DEVICE == "xpu"
 
 
+def _targets_pascal_cuda() -> bool:
+    """True when this build targets a Pascal (sm_6x) GPU.
+
+    FlashAttention ships SM80+/SM90-only kernels, so its extensions are built
+    for architectures that Pascal can never load.
+    """
+    if not _is_cuda():
+        return False
+
+    torch_arch_list = os.getenv("TORCH_CUDA_ARCH_LIST", "")
+    if re.search(r"(^|[;,\s])6\.[012]($|[;,\s])", torch_arch_list):
+        return True
+
+    if re.search(
+        r"CMAKE_CUDA_ARCHITECTURES=(6[012]|6\.[012])\b", os.getenv("CMAKE_ARGS", "")
+    ):
+        return True
+
+    if torch.cuda.is_available():
+        major, _minor = torch.cuda.get_device_capability()
+        if major == 6:
+            return True
+
+    return False
+
+
 def _build_custom_ops() -> bool:
     return _is_cuda() or _is_hip()
 
@@ -1539,12 +1565,15 @@ if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
 if _is_cuda():
-    ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
-    ):
-        # FA3 requires CUDA 12.3 or later
-        ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
+    if not _targets_pascal_cuda():
+        # FA2/FA3 are SM80+/SM90-only and not optional, so skip them rather
+        # than build extensions Pascal cannot load.
+        ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
+        if USE_PRECOMPILED_EXTENSIONS or (
+            CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
+        ):
+            # FA3 requires CUDA 12.3 or later
+            ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
     # FA4 CuteDSL - Python-only component for FA4's cute DSL support
     # Optional since this doesn't produce a .so file, just copies Python files
     ext_modules.append(
@@ -1605,6 +1634,15 @@ package_data = {
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
+        # Pascal JIT-compiled CUDA sources, loaded at runtime via
+        # torch.utils.cpp_extension.load (see the pascal_* loader modules);
+        # they must ship in wheels and sdists. When a new .cu is added under
+        # vllm/, extend these globs or the JIT-loader will fail to find it.
+        "model_executor/layers/quantization/pascal_gguf/*.cu",
+        "model_executor/layers/quantization/pascal_gguf/profiles/*.json",
+        "model_executor/kernels/linear/scaled_mm/pascal_dp4a_gemm.cu",
+        "model_executor/kernels/linear/pascal_skinny_gemm.cu",
+        "models/qwen4_exp/nvidia/ops/qsa_pascal.cu",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         "third_party/flash_linear_attention/LICENSE",

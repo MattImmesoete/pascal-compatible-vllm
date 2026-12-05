@@ -58,6 +58,51 @@ class NonUvaBuffer:
         return self._uva[:n].copy_(self.cpu[:n], non_blocking=True)
 
 
+class DeviceMirrorBuffer:
+    """Pinned host staging + a device copy refreshed on every ``uva()`` call.
+
+    Same contract as :class:`UvaBuffer` for :class:`UvaBufferPool` users (the
+    host writes ``cpu``/``np``, then takes ``uva()``), but kernels read device
+    memory: one stream-ordered H2D copy per call instead of one PCIe read per
+    kernel program. Used where device reads of host memory are slow (see
+    :func:`_pool_buffer_cls`): on Tesla P40s the MRv2 sampler's Triton kernels
+    read per-request temperature/seed from UVA in every program, which took
+    1.1 ms at batch 1 and 11.4 ms at batch 16 for 0.08 ms of work.
+    """
+
+    def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
+        from vllm.platforms import current_platform
+
+        self.cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+        self.np = self.cpu.numpy()
+        self._dev = torch.zeros(size, dtype=dtype, device=current_platform.device_type)
+
+    def uva(self, n: int | None = None) -> torch.Tensor:
+        if n is None:
+            return self._dev.copy_(self.cpu, non_blocking=True)
+        return self._dev[:n].copy_(self.cpu[:n], non_blocking=True)
+
+
+def _pool_buffer_cls() -> type:
+    """Buffer class of :class:`UvaBufferPool` slots.
+
+    UVA (upstream default) unless pinned memory is unavailable, or the device
+    is a Pascal sm_61 part (or ``VLLM_GPU_STATE_DEVICE_BUFFERS=1``), where
+    per-program reads of host memory dominate the sampling and input-prep
+    kernels; ``VLLM_GPU_STATE_DEVICE_BUFFERS=0`` keeps UVA there.
+    """
+    import os
+
+    if not is_uva_available():
+        return NonUvaBuffer
+    env = os.environ.get("VLLM_GPU_STATE_DEVICE_BUFFERS")
+    if env is not None:
+        return DeviceMirrorBuffer if env == "1" else UvaBuffer
+    from vllm.utils.pascal_capability import is_pascal_sm61
+
+    return DeviceMirrorBuffer if is_pascal_sm61() else UvaBuffer
+
+
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
 
@@ -77,7 +122,7 @@ class UvaBufferPool:
         self.max_concurrency = max_concurrency
 
         # UVA buffers for concurrency
-        self._buffer_cls = UvaBuffer if is_uva_available() else NonUvaBuffer
+        self._buffer_cls = _pool_buffer_cls()
         self._uva_bufs = [self._buffer_cls(size, dtype) for _ in range(max_concurrency)]
         # Current buffer index
         self._curr = 0
