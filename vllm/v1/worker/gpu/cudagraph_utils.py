@@ -14,6 +14,7 @@ import torch.nn as nn
 from tqdm import tqdm
 
 from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
 )
@@ -33,6 +34,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -55,6 +57,19 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 logger = init_logger(__name__)
+
+
+def _segmented_graph_opt_in() -> bool:
+    """Whether the ``PASCAL_GGUF_SEGMENTED_GRAPH`` opt-in applies here (F5).
+
+    Delegates to the single authority in the streamed-GGUF package: honoured on
+    any architecture, only when this process's model uses that quant method.
+    """
+    from vllm.model_executor.layers.quantization.pascal_gguf.graph_break import (
+        segmented_graph_opt_in,
+    )
+
+    return segmented_graph_opt_in()
 
 
 class AttentionState(NamedTuple):
@@ -488,18 +503,31 @@ class CudaGraphManager:
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.NONE)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
+                        with capture_pool(self.pool, self.vllm_config) as pool:
+                            if _segmented_graph_opt_in():
+                                if desc.num_ubatches > 1:
+                                    raise ValueError(
+                                        "PASCAL_GGUF_SEGMENTED_GRAPH does not "
+                                        "support microbatching"
+                                    )
+                                # only the streamed-GGUF ops break this
+                                # graph; GDN and QSA stay inside it
+                                graph = BreakableCUDAGraphCapture(
+                                    pool=pool, break_decorated_ops=False
+                                )
+                                with graph:
+                                    forward_fn(CUDAGraphMode.NONE)
+                                    get_offloader().join_after_forward()
+                            else:
+                                with torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ):
+                                    forward_fn(CUDAGraphMode.NONE)
+                                    # Join offloader's copy stream after forward to
+                                    # avoid unjoined stream error. The last layer's
+                                    # start_prefetch forks copy_stream, but
+                                    # wait_prefetch only happens in the next forward.
+                                    get_offloader().join_after_forward()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
@@ -686,7 +714,8 @@ class ModelCudaGraphManager(CudaGraphManager):
             }
             if not self.is_first_pp_rank:
                 # Update for non-first PP ranks.
-                model_inputs["input_ids"] = None
+                if not requires_raw_input_tokens(model):
+                    model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
                 assert intermediate_tensors is not None
                 model_inputs["intermediate_tensors"] = intermediate_tensors[:num_tokens]
