@@ -22,6 +22,14 @@ ALLOWED_FILES = {
     "vllm/distributed/weight_transfer/ipc_engine.py",
     "vllm/distributed/weight_transfer/sharded_rdt_engine.py",
     "tests/distributed/test_packed_tensor.py",
+    # Pascal GGUF path: CUDA-only kernels and per-device sizing
+    "vllm/model_executor/layers/quantization/pascal_gguf/",
+    "tests/quantization/pascal_gguf/",
+    # Pascal capability and JIT helpers: the current-device query sits in fallbacks that
+    # rely on it raising before CUDA is usable
+    "vllm/utils/pascal_capability.py",
+    "vllm/utils/pascal_jit.py",
+    "vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py",
 }
 
 

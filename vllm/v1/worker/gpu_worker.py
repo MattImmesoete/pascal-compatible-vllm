@@ -500,6 +500,12 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
+            # Pascal (cc 6.1) only; a no-op on every other device. Fails
+            # before any Triton kernel exists if Triton is not the patched build.
+            from vllm.utils.pascal_triton import ensure_patched_triton_on_pascal
+
+            ensure_patched_triton_on_pascal(visible_device_index)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking

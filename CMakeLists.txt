@@ -128,7 +128,7 @@ elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
   set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
 else()
-  set(CUDA_SUPPORTED_ARCHS "7.0;7.5;8.0;8.6;8.7;8.9;9.0")
+  set(CUDA_SUPPORTED_ARCHS "6.0;6.1;7.0;7.5;8.0;8.6;8.7;8.9;9.0")
 endif()
 
 #
@@ -461,10 +461,34 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/hisparse_kernels.cu"
-      "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
-      "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
-      "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
+      "csrc/hisparse_kernels.cu")
+
+    # Direct-DCP gather/reduce uses `ld.acquire.sys` and
+    # `multimem.st.release.sys`, which ptxas only accepts for sm_70 or newer.
+    #
+    # This must ask whether EVERY target accepts them, not whether some do:
+    # the blanket per-source gencode applied to VLLM_STABLE_EXT_SRC covers every
+    # target at once, so once listed these files are compiled for the 6.1 half
+    # too and a mixed 6.1+8.6 build fails there. Context parallelism is
+    # therefore only present in an all-sm_70+ build.
+    #
+    # Omitting it cannot change behaviour on the Pascal or RTX 3090 targets:
+    # every caller of torch.ops._C.direct_dcp_* first builds a workspace, and
+    # the workspace factories return None unless
+    # direct_cp_multicast_enabled() holds -- which requires symmetric-memory
+    # multicast support. Measured with
+    # _SymmetricMemory.has_multicast_support: False on both the Tesla P40 and
+    # the RTX 3090, so on this machine these ops are never reached.
+    cuda_archs_all_at_least(DIRECT_DCP_ARCHS "7.0" "${CUDA_ARCHS}")
+    if(DIRECT_DCP_ARCHS)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
+        "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
+        "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
+    else()
+      message(STATUS "Not building direct-DCP kernels: a pre-sm_70 target "
+                     "cannot compile them")
+    endif()
 
     SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
 
@@ -1284,10 +1308,24 @@ set(VLLM_MOE_EXT_SRC
   "csrc/moe/topk_softmax_kernels.cu"
   "csrc/moe/topk_softplus_sqrt_kernels.cu")
 
+# WNA16 grouped GEMM accumulates with atomicAdd(__half*), which CUDA only
+# declares for sm_70 and newer, so it cannot be compiled for Pascal.
+#
+# As with direct-DCP, every target has to accept the source: moe_wna16.cu is
+# given the blanket gencode over CUDA_ARCHS, so one pre-sm_70 target rules it
+# out of the whole build rather than just out of that target.
+cuda_archs_all_at_least(MOE_WNA16_SUPPORTED "7.0" "${CUDA_ARCHS}")
+
 if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_MOE_EXT_SRC
-    "csrc/moe/moe_wna16.cu"
     "csrc/moe/grouped_topk_kernels.cu")
+  if(MOE_WNA16_SUPPORTED)
+    list(APPEND VLLM_MOE_EXT_SRC
+      "csrc/moe/moe_wna16.cu")
+  else()
+    message(STATUS "Not building moe_wna16 kernels as no compatible archs found"
+                   " in CUDA target architectures")
+  endif()
 endif()
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1302,7 +1340,7 @@ set_gencode_flags_for_srcs(
   SRCS "${VLLM_MOE_EXT_SRC}"
   CUDA_ARCHS "${CUDA_ARCHS}")
 
-if(VLLM_GPU_LANG STREQUAL "CUDA")
+if(VLLM_GPU_LANG STREQUAL "CUDA" AND MOE_WNA16_SUPPORTED)
   set(VLLM_MOE_WNA16_SRC
     "csrc/moe/moe_wna16.cu")
 
@@ -1439,6 +1477,10 @@ define_extension_target(
   INCLUDE_DIRECTORIES ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
   USE_SABI 3
   WITH_SOABI)
+
+if(MOE_WNA16_SUPPORTED)
+  target_compile_definitions(_moe_C_stable_libtorch PRIVATE VLLM_MOE_WNA16)
+endif()
 
 # Set TORCH_TARGET_VERSION for stable ABI compatibility.
 # This ensures we only use C-shim APIs available in PyTorch 2.11.

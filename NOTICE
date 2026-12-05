@@ -1,0 +1,55 @@
+vLLM for Pascal GPUs (unofficial fork of vLLM, https://github.com/vllm-project/vllm)
+Copyright contributors to the vLLM project. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This fork adds support for NVIDIA Pascal GPUs (compute capability 6.1) and GGUF serving of Qwen4 and ERNIE 5.5.
+It includes or adapts the following third-party code, each under the Apache License, Version 2.0:
+
+* vllm/third_party/qwen4_encoding.py: Qwen4 chat protocol encoder, vendored unmodified from
+  https://huggingface.co/Qwen/Qwen4-35B-A3B (encoding_qwen4.py, revision 849378c8db0d4537b7c6731738147378729d8920).
+* vllm/third_party/ernie5_5_encoding.py: ERNIE 5.5 chat protocol encoder by Baidu, vendored unmodified from
+  https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview (encoding_ernie.py, revision
+  ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe).
+* vllm/models/ernie5_5/, vllm/transformers_utils/configs/ernie5_5.py, vllm/parser/ernie5_5.py,
+  vllm/tokenizers/ernie5_5.py and vllm/renderers/segment_chat.py: adapted (modified) from Baidu's vLLM-ERNIE
+  plugin, https://github.com/baidu/vLLM-ERNIE (commit ba322a5).
+
+It also includes code adapted from ggml (https://github.com/ggml-org/ggml), as distributed with llama.cpp
+(https://github.com/ggml-org/llama.cpp), under the MIT License:
+
+* vllm/model_executor/layers/quantization/pascal_gguf/quants.py: the GGUF block layouts (ggml-common.h), the
+  kvalues_iq4nl table and the iq3s_grid and iq3xxs_grid lookup tables, and decoders that follow ggml's reference
+  dequantizers (ggml-quants.c dequantize_row_*, get_scale_min_k4).
+* vllm/model_executor/layers/quantization/pascal_gguf/pascal_gguf_mmvq.cu: the block layouts and the kvalues_iq4nl
+  table, the dot-product structure of ggml's mmvq (ggml-cuda/vecdotq.cuh vec_dot_*_q8_1, mmvq.cu), the
+  get_int_from_table_16 lookup, the IQ3_XXS sign coding, get_scale_min_k4 and decoders that follow ggml's reference
+  dequantizers (dequantize_row_*).
+* vllm/model_executor/layers/quantization/pascal_gguf/pascal_gguf_expand.cu: the block layouts, the kvalues_iq4nl
+  table and the IQ3_S grid decode.
+* vllm/model_executor/layers/quantization/pascal_gguf/pascal_gguf_gemm.cu: block decoding helpers copied from
+  pascal_gguf_mmvq.cu (block layouts, kvalues_iq4nl, IQ3_S grid decode).
+
+The ggml license:
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The Pascal-patched Triton this fork requires is distributed separately (https://github.com/MattImmesoete/triton-pascal).

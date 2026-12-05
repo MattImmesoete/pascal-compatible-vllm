@@ -659,3 +659,38 @@ function (define_extension_target MOD_NAME)
 
   install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
 endfunction()
+
+#
+# cuda_archs_all_at_least(OUT_RESULT MIN_VERSION CUDA_ARCHS)
+#
+# Sets OUT_RESULT to ON only when EVERY architecture in CUDA_ARCHS is at least
+# MIN_VERSION, and OFF for an empty list.
+#
+# This is deliberately NOT cuda_archs_loose_intersection. A translation unit
+# that joins a shared source list is compiled once per target architecture, so
+# it may only join the build when the OLDEST target compiles it; an intersection
+# answers "does some target support this", which is the wrong question for
+# sources that carry PTX rejected by older targets.
+#
+function(cuda_archs_all_at_least OUT_RESULT MIN_VERSION CUDA_ARCHS)
+  set(_all ON)
+  foreach(_arch IN LISTS CUDA_ARCHS)
+    # Callers pass what extract_unique_cuda_archs_ascending produced, which is
+    # dotted ("6.1", "12.0f"). Normalize a raw gencode number the same way
+    # string_to_ver does first: 61 must mean 6.1 here, and "61" compared as an
+    # integer would otherwise look greater than every minimum.
+    set(_ver "${_arch}")
+    if(NOT _ver MATCHES "[.]")
+      string_to_ver(_ver "${_ver}")
+    endif()
+    string(REGEX REPLACE "[^0-9.].*$" "" _ver "${_ver}")
+    if(NOT _ver VERSION_GREATER_EQUAL "${MIN_VERSION}")
+      set(_all OFF)
+      break()
+    endif()
+  endforeach()
+  if(NOT CUDA_ARCHS)
+    set(_all OFF)
+  endif()
+  set(${OUT_RESULT} ${_all} PARENT_SCOPE)
+endfunction()
