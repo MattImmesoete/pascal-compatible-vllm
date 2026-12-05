@@ -29,6 +29,8 @@ QuantizationMethods = Literal[
     "humming",
     "compressed-tensors",
     "experts_int8",
+    "experts_int8_pascal",
+    "pascal_gguf",
     "quark",
     "moe_wna16",
     "torchao",
@@ -183,6 +185,20 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         # below only applies to the `--quantization mxfp8` CLI path.
         "mxfp8": ModelOptMxFp8Config,
     }
+
+    # The Pascal paths (finding F6) are imported only when that quantization
+    # name is requested: importing either module eagerly pulls the whole
+    # pascal_gguf runtime chain (expert_store, graph_break ->
+    # breakable_cudagraph) -- and its import-time side effects -- into every
+    # process that merely looks up a quantization config.
+    if quantization == "experts_int8_pascal":
+        from .experts_int8_pascal import PascalExpertsInt8Config
+
+        method_to_config[quantization] = PascalExpertsInt8Config
+    elif quantization == "pascal_gguf":
+        from .pascal_gguf.quant_config import PascalGgufConfig
+
+        method_to_config[quantization] = PascalGgufConfig
 
     # Register online shorthands (e.g. "fp8_per_tensor") as quant methods.
     # setdefault so a shorthand that is also a checkpoint method (e.g. "mxfp8")

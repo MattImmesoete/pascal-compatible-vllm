@@ -31,6 +31,8 @@ logger = init_logger(__name__)
 class Int8MoeBackend(Enum):
     TRITON = "TRITON"
     HUMMING = "HUMMING"
+    # Experimental: sm_61-family dp4a int8 W8A8 experts (Pascal, M18-C family).
+    PASCAL_DP4A = "PASCAL_DP4A"
     CPU = "CPU"
 
 
@@ -41,6 +43,7 @@ def _get_priority_backends(
     return [
         Int8MoeBackend.TRITON,
         Int8MoeBackend.HUMMING,
+        Int8MoeBackend.PASCAL_DP4A,
         Int8MoeBackend.CPU,
     ]
 
@@ -67,6 +70,12 @@ def backend_to_kernel_cls(
             HummingGroupedExperts,
             HummingIndexedExperts,
         ]
+    elif backend == Int8MoeBackend.PASCAL_DP4A:
+        from vllm.model_executor.layers.fused_moe.experts.pascal_dp4a_moe import (
+            PascalDP4AExperts,
+        )
+
+        return [PascalDP4AExperts]
     elif backend == Int8MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             ArmCPUExpertsInt8,
@@ -275,7 +284,11 @@ def convert_to_int8_moe_kernel_format(
             quant_config=_humming_int8_weight_schema(w13, layer.w13_weight_scale),
         )
         return layer.w13_weight, layer.w2_weight
-    elif int8_backend not in (Int8MoeBackend.TRITON, Int8MoeBackend.CPU):
+    elif int8_backend not in (
+        Int8MoeBackend.TRITON,
+        Int8MoeBackend.CPU,
+        Int8MoeBackend.PASCAL_DP4A,
+    ):
         raise ValueError(f"Unsupported Int8 MoE backend: {int8_backend.value}")
 
     return w13, w2

@@ -19,6 +19,7 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
+from vllm.utils.pascal_capability import is_pascal_dp4a_family
 
 logger = init_logger(__name__)
 
@@ -33,8 +34,15 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # turing and up
-        return 75
+        # 75 -> 61 on the Pascal cc 6.1 family only (every other device keeps the
+        # upstream 75). R27-B: the fatal per-layer _check_scheme_supported must
+        # admit the Pascal cc 6.1 family, where the dp4a dense kernel
+        # (PascalDP4AInt8ScaledMMLinearKernel, first in the CUDA int8 kernel
+        # order) serves the dynamic-symmetric channelwise recipe.  Recipes
+        # that kernel cannot implement are still rejected by name at
+        # init_int8_linear_kernel.  The experts_int8_pascal.py gate is the
+        # pattern (a lower bound only).
+        return 61 if is_pascal_dp4a_family() else 75
 
     def create_weights(
         self,

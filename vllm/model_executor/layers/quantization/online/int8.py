@@ -29,6 +29,29 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     weight_amax,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
+
+
+def _requests_per_act_token_w8a8() -> bool:
+    """Capability-conditional W8A8 request (M19 I1.5 amendment).
+
+    True only for the cc 6.1 family (61..69, the Pascal dp4a parts the
+    PASCAL_DP4A backend serves) -- or when the platform cannot answer a
+    capability query at all (the driver-less host, where the startup gate is
+    likewise skipped, vllm/config/vllm.py:794-804, so the wiring stays
+    constructible and CPU-testable).  Every cc >= 7.0 device keeps the shipped
+    W8A16 baseline; ROCm never flips.
+    """
+    if (
+        current_platform.is_rocm()
+        or current_platform.is_cpu()
+        or current_platform.is_xpu()
+    ):
+        return False
+    cap = current_platform.get_device_capability()
+    if cap is None:
+        return True
+    return 61 <= cap.to_int() <= 69
 
 
 class Int8OnlineMoEMethod(OnlineMoEMethodBase):
@@ -124,11 +147,22 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> "FusedMoEQuantConfig | None":
+        # Per-channel-int8 requests genuine W8A8: dynamic per-token activation
+        # scales (a1/a2 absent), so the W8A8 branch (oracle/int8.py:216-224)
+        # fires instead of the W8A16 default.  Capability-conditional (M19
+        # I1.5 amendment): only the cc 6.1 family (61..69) -- the Pascal dp4a
+        # parts this wiring exists for -- may flip to W8A8; every cc >= 7.0
+        # device keeps the shipped W8A16 baseline (the RTX 3090 experts_int8
+        # path must not change precision).  A capability query that cannot be
+        # answered (driver-less host) follows the startup gate's skip
+        # semantics (vllm/config/vllm.py:794-804) and requests W8A8; ROCm is
+        # always excluded.
         return make_int8_moe_quant_config(
             int8_backend=self.int8_backend,
             w1_scale=getattr(layer, "w13_scale", None),
             w2_scale=getattr(layer, "w2_scale", None),
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
+            per_act_token_quant=_requests_per_act_token_w8a8(),
             layer=layer,
         )

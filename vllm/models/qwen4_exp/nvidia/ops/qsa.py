@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
 import torch
@@ -14,6 +15,74 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.pascal_capability import require_pascal_for_opt_in
+
+# Reduction temporaries on top of the staged K/V tiles. Upper bound of what has
+# been measured for this kernel: 4096 B on sm_61, 2304-2560 B on sm_86, at
+# HEAD_DIM=256 fp16. Over-estimating only ever declines a tile that would have
+# fit. Setting this to 0 would predict 65536 B at BLOCK_N=64 and so admit that
+# tile on a device with 69631 B, which the measured 69632 B says it cannot launch.
+_SPLITK_SMEM_RESIDUAL = 4096
+# Smallest K dimension fp16 tl.dot accepts, and so the floor of the search.
+_SPLITK_MIN_BLOCK_N = 16
+# Assumed ceiling when a device's real limit cannot be determined. Fail-closed
+# without collapsing the tile to the floor: it admits BLOCK_N=32 (36864 B) and
+# declines 64, matching every device this kernel is known to run on.
+_SPLITK_SMALLEST_KNOWN_LIMIT = 49152
+# Pascal prefill dispatch. Every GPU other than sm_61 runs the shipping Triton kernel
+# and its GB300 config table unchanged.
+#   PASCAL_QSA_PREFILL_KERNEL unset / =auto  (default since D3-8) chosen per call from
+#       the executing device: `simt` on compute capability (6, 1) for the geometry that
+# kernel supports (fp16, head_dim 256, group size 12 or 8), `triton` everywhere else,
+#       so a mixed P40 + 3090 pipeline uses each where it applies. On the P40 SIMT is
+#       ~37x faster than the shipping config; error vs a float64 oracle below the
+#       shipping kernel's on 16/16 real serve captures; held-out non-inferiority vs a
+#       benign reorder control passed with free and with pinned MoE routing
+#       (D3-8 study; the D3-7 drift gate it failed also
+#       fails that benign control).
+#   PASCAL_QSA_PREFILL_KERNEL=triton      the shipping Triton kernel on every device
+#   PASCAL_QSA_PREFILL_KERNEL=triton_p40  shipping Triton kernel with the launch
+#       config measured fastest on sm_61 (BLOCK_N=16, 4 warps, 1 split)
+#   PASCAL_QSA_PREFILL_KERNEL=simt        fp32 SIMT CUDA kernel (qsa_pascal.cu)
+# Only batches with `use_prefill_config` and at least PASCAL_QSA_SIMT_MIN_ROWS rows
+# are redirected (default 12: below that the shipping split-K path measured equal
+# or faster on a P40): decode and tiny batches keep it. Requesting an unsupported
+# shape under `simt` raises; there is no silent fallback.
+_PREFILL_KERNEL_ENV = "PASCAL_QSA_PREFILL_KERNEL"
+_PREFILL_MIN_ROWS_ENV = "PASCAL_QSA_SIMT_MIN_ROWS"
+_PREFILL_MODES = ("triton", "triton_p40", "simt")
+_SM61_DEVICE_CACHE: dict[int, bool] = {}
+
+
+def _auto_prefill_mode(q: torch.Tensor, k_cache: torch.Tensor) -> str:
+    """Prefill mode for PASCAL_QSA_PREFILL_KERNEL=auto: `simt` on an sm_61 device
+    for the geometry the SIMT kernel supports, else `triton`."""
+    idx = (
+        q.device.index
+        if q.device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    sm61 = _SM61_DEVICE_CACHE.get(idx)
+    if sm61 is None:
+        sm61 = tuple(torch.cuda.get_device_capability(idx)) == (6, 1)
+        _SM61_DEVICE_CACHE[idx] = sm61
+    if (
+        sm61
+        and q.dtype == torch.float16
+        and q.shape[2] == 256
+        and k_cache.dtype == torch.float16
+        and q.shape[1] in (12 * k_cache.shape[2], 8 * k_cache.shape[2])
+    ):
+        return "simt"
+    return "triton"
+
+
+# Launch counters per kernel family (process-local): dispatch tests and the
+# end-to-end profiles read them.
+DISPATCH_COUNTS: dict[str, int] = {"triton": 0, "triton_p40": 0, "simt": 0}
+# Per-device smem limit, keyed by device index. Never a single process-global:
+# this host mixes P40s and 3090s with different limits.
+_SMEM_LIMIT_CACHE: dict[int, int] = {}
 
 
 @lru_cache(maxsize=1)
@@ -476,6 +545,178 @@ def _compress_qsa_groups_kernel(
     )
 
 
+def _splitk_smem_bytes(block_n: int, head_dim: int, itemsize: int) -> int:
+    """Predicted dynamic shared memory for one split-K specialization.
+
+    The staged term is derived from the kernel body: it loads a K tile of
+    ``HEAD_DIM x BLOCK_N`` and a V tile of ``BLOCK_N x HEAD_DIM``, both in the cache
+    dtype, so ``2 * BLOCK_N * head_dim * itemsize``. At HEAD_DIM=256 fp16 that is
+    exactly ``1024 * BLOCK_N`` -- 32768 B at BLOCK_N=32, 65536 B at BLOCK_N=64.
+
+    The residual is empirical, NOT derived, and is an upper bound rather than a
+    prediction. Measured as ``metadata.shared`` minus the staged term: 4096 B
+    constant on sm_61, but 2304-2560 B on sm_86 and varying with num_warps there.
+    Predicted values therefore over-state sm_86 by ~1.5-4 KB, which is the safe
+    direction (it can only decline a tile that would have fit).
+
+    Scope, deliberately narrow. The query tile and the fp32 accumulator both scale
+    with ``BLOCK_M = next_power_of_2(num_query_heads / num_kv_heads)`` (4 for this
+    checkpoint), and they contribute to the residual -- but not at full tensor size,
+    since query + accumulator + scores exceed 4096 B while sm_61's measured residual
+    is 4096 B, so Triton is keeping part of them in registers. The residual is
+    therefore carried as one measured bound rather than a decomposition: it is right
+    for this checkpoint's group size and unverified for a wider GQA group, a wider
+    HEAD_DIM, or a larger dtype. `perrow_splitk_smem_probe.py` compares the model
+    against ``metadata.shared`` on hardware, which is what makes drift visible
+    instead of silently tolerated.
+
+    Deliberately not multiplied by ``num_stages``: all 97 compiled sm_61 artefacts
+    measure one stage's tiles, so the tile loop is not software-pipelined here. A
+    Triton that starts pipelining roughly doubles the staged term.
+    """
+    return 2 * block_n * head_dim * itemsize + _SPLITK_SMEM_RESIDUAL
+
+
+def _device_smem_limit(device_index: int) -> int | None:
+    """Per-block shared memory for one device, as Triton itself measures it.
+
+    ``triton.compiler.compiler.max_shared_mem`` is the value the launcher compares
+    against before raising ``OutOfResources``. It reads
+    ``CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`` -- the *opt-in* limit,
+    which from Volta on is larger than the plain per-block limit (a 3090 reports
+    49152 plain and 101376 opt-in). Using the plain limit would decline tiles the
+    device can launch. Reading Triton's own accessor rather than a hand-picked CUDA
+    attribute keeps this check equal to the check that actually refuses the launch.
+
+    Returns None when it cannot be determined; never raises, so a host with no
+    usable device degrades to the conservative tile instead of failing the call.
+
+    Cached per device index, which is the only correct key on this host: it mixes
+    P40s and 3090s, so one process-global value would be right only for whichever
+    GPU asked first. Cached on success only -- a failure during early startup must
+    be retried, not latched for the life of the process.
+    """
+    limit = _SMEM_LIMIT_CACHE.get(device_index)
+    if limit is not None:
+        return limit
+    try:
+        from triton.compiler.compiler import max_shared_mem
+
+        probed = max_shared_mem(device_index)
+    except Exception:  # noqa: BLE001 - any driver/triton failure means unknown
+        return None
+    if not isinstance(probed, int) or probed <= 0:
+        return None
+    _SMEM_LIMIT_CACHE[device_index] = probed
+    return probed
+
+
+def _splitk_block_n_fits(
+    block_n: int, head_dim: int, itemsize: int, limit: int | None
+) -> bool:
+    """Whether one tile fits the device. An unknown limit fits nothing: fail-closed.
+
+    The asymmetry justifying it: declining a tile that would have fit costs a
+    little throughput, admitting one that does not fit aborts the launch.
+    """
+    if limit is None:
+        return False
+    return _splitk_smem_bytes(block_n, head_dim, itemsize) <= limit
+
+
+def _capability_at_least_80(device_index: int | None) -> bool:
+    """Whether the device's compute capability is (8, 0) or above.
+
+    Used to scope the split-K BLOCK_N cap: from Ampere on every opt-in
+    per-block shared-memory limit is at least 101376 B, larger than the largest
+    tile this kernel can build (69632 B for HEAD_DIM=256 fp16), so the tuned
+    table value always launches there and the probe below can only ever say
+    "fits". Skipping the probe on those devices is what keeps an unavailable
+    or failing ``max_shared_mem`` from silently halving BLOCK_N -- a pure
+    throughput loss with no error anywhere (finding F4). Volta and Turing are
+    NOT covered: their limits (98304 / 65536 B) straddle the 69632 B tile, so
+    they keep asking the device. Errors mean "not known to be Ampere+", which
+    correctly falls through to the probe.
+    """
+    try:
+        if device_index is None:
+            device_index = torch.accelerator.current_device_index()
+        major, _ = torch.cuda.get_device_capability(device_index)[:2]
+    except Exception:  # noqa: BLE001 - no visible GPU: run the smem probe
+        return False
+    return major >= 8
+
+
+def _splitk_max_block_n(
+    block_n: int, head_dim: int, itemsize: int, device_index: int | None = None
+) -> int:
+    """Reduce a tuned `BLOCK_N` to the largest one this device can launch.
+
+    `_select_config`'s table was tuned on GB300 and three of its branches pick
+    BLOCK_N=64, which at HEAD_DIM=256 fp16 needs 69632 B of shared memory. Compute
+    capability does not say whether that fits, because per-block shared memory is
+    *not* monotonic in architecture. Opt-in limits measured on this host and in
+    NVIDIA's tables, with the largest tile this kernel can therefore take:
+
+        sm_61 Tesla P40    49152 B -> BLOCK_N 32 (needs 36864)
+        sm_70 V100         98304 B -> BLOCK_N 64
+        sm_75 Turing       65536 B -> BLOCK_N 32
+        sm_86 RTX 3090    101376 B -> BLOCK_N 64
+
+    So eligibility is asked of the device rather than inferred from its capability:
+    keep the tuned tile when it fits, otherwise halve down to 16 (the smallest K
+    dimension fp16 `tl.dot` accepts). Note sm_75 -- a `capability >= 70` test admits
+    BLOCK_N=64 on Turing and is wrong for it, which is why cc < 8.0 here only ever
+    asks the device; capability IS used, but only to exempt Ampere+ (whose limits
+    are provably large enough) from the probe entirely.
+
+    Two unknown cases both fail closed: no determinable limit, and no usable
+    geometry. If even the floor does not fit, still return the floor and let Triton
+    raise OutOfResources with real numbers rather than inventing a verdict from a
+    model; the floor is 12288 B here, so that path needs a device too small to run
+    this model at all.
+
+    The device is the one *this call* runs on, not device 0 and not whichever device
+    CUDA initialised first: Triton resolves its own launch device via
+    `torch._C._cuda_getDevice()`, the same handle as
+    `torch.accelerator.current_device_index()`
+    (verified on this host, both returning 0), so consulting another card can check
+    the wrong device's memory.
+    """
+    if head_dim <= 0 or itemsize <= 0:
+        return min(block_n, _SPLITK_MIN_BLOCK_N)
+    if _capability_at_least_80(device_index):
+        # Ampere+ keeps the tuned table value no matter what the probe would
+        # say (it can only say "fits" there); see _capability_at_least_80. The
+        # unknown-limit fallback further below is therefore scoped to cc < 8.0.
+        return block_n
+    if device_index is None:
+        # Raises when no CUDA device is visible, which is normal on a CPU-only host
+        # and for warmup/config queries made before a device exists. Unknown limit
+        # then means unknown limit: fall back to the smallest known device.
+        try:
+            device_index = torch.accelerator.current_device_index()
+        except Exception:  # noqa: BLE001 - RuntimeError with no visible GPU
+            device_index = -1
+    limit = _device_smem_limit(device_index)
+    if limit is None:
+        # Undeterminable is not "nothing fits" -- that would walk the tile down to
+        # the floor and pay a real throughput cost on a perfectly capable device.
+        # Assume the smallest limit this kernel has ever been measured on instead,
+        # which admits only tiles that launch on every device in that range, so it
+        # cannot fail open. Triton remains the authority: if some device below this
+        # exists, it raises OutOfResources with the real numbers.
+        limit = _SPLITK_SMALLEST_KNOWN_LIMIT
+    candidate = block_n
+    # Halve while it does not fit, never below the floor -- and never upward, so a
+    # table value already smaller than the floor is returned untouched.
+    while candidate > _SPLITK_MIN_BLOCK_N and not _splitk_block_n_fits(
+        candidate, head_dim, itemsize, limit
+    ):
+        candidate //= 2
+    return candidate
+
+
 def _select_sm120_config(
     base_programs: int, use_prefill_config: bool, is_fp8: bool
 ) -> tuple[int, int, int]:
@@ -549,6 +790,9 @@ def _select_config(
     use_prefill_config: bool,
     num_columns: int,
     is_fp8: bool = False,
+    *,
+    head_dim: int,
+    itemsize: int,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
@@ -557,6 +801,16 @@ def _select_config(
     the uniform decode/verify length). This default table was tuned on GB300;
     sm_120 (RTX PRO 6000 Blackwell) dispatches to _select_sm120_config instead,
     and sm_90 (Hopper) to _select_sm90_config.
+
+    `head_dim` and `itemsize` are required, not defaulted: they decide the shared
+    memory the tile needs, and a default that silently disagreed with the live
+    checkpoint would make every eligibility answer on this page unfounded.
+
+    Every branch's BLOCK_N goes through `_splitk_max_block_n()`, which only ever
+    reduces it. The cap must be applied BEFORE `num_tiles` is derived: NUM_TILES
+    bounds the kernel's tile loop, so deriving it first would launch a BLOCK_N=32
+    kernel with a BLOCK_N=64 tile count -- every output element still written, half
+    the columns silently skipped, no crash to find.
     """
     base_programs = num_rows * num_kv_heads
     if _is_sm120():
@@ -585,6 +839,7 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = 64, 4, 2
     else:
         BLOCK_N, target_splits, num_warps = 64, 1, 2
+    BLOCK_N = _splitk_max_block_n(BLOCK_N, head_dim, itemsize)
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
@@ -634,17 +889,22 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
-    assert q.dtype == torch.bfloat16
     assert k_cache.dtype == v_cache.dtype
     is_fp8 = k_cache.dtype == torch.float8_e4m3fn
     if is_fp8:
+        assert q.dtype == torch.bfloat16
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
         # and pass V's dequant scale as the kernel's output scale.
         softmax_scale = (head_dim**-0.5) * float(k_scale)
         output_scale = float(v_scale)
     else:
-        assert k_cache.dtype == torch.bfloat16
+        # The property the kernel needs is "all three agree, in a 16-bit float",
+        # not "all three are bfloat16": `out` is `empty_like(q)`.
+        assert q.dtype == k_cache.dtype
+        assert q.dtype in (torch.bfloat16, torch.float16), (
+            f"QSA sparse attention needs a 16-bit dtype, got {q.dtype}"
+        )
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert logical_indices.dtype == block_table.dtype == torch.int32
@@ -667,12 +927,62 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    mode = os.environ.get(_PREFILL_KERNEL_ENV, "auto")
+    if mode == "auto":
+        mode = _auto_prefill_mode(q, k_cache)
+    if mode not in _PREFILL_MODES:
+        raise ValueError(
+            f"{_PREFILL_KERNEL_ENV}={mode!r} is not one of {_PREFILL_MODES}"
+        )
+    if mode != "triton":
+        require_pascal_for_opt_in(
+            _PREFILL_KERNEL_ENV, mode, torch.cuda.get_device_capability(q.device)
+        )
+    redirect = (
+        mode != "triton"
+        and use_prefill_config
+        and q.shape[0] >= int(os.environ.get(_PREFILL_MIN_ROWS_ENV, "12"))
+    )
+    if redirect and mode == "simt":
+        # Unsupported geometry/dtype raises; it never falls back to Triton.
+        from .qsa_pascal import qsa_sparse_paged_attention_simt
+
+        if q.dtype != torch.float16:
+            raise ValueError("PASCAL_QSA_PREFILL_KERNEL=simt supports fp16 only")
+        result = qsa_sparse_paged_attention_simt(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            output_gate=output_gate_view,
+        )
+        DISPATCH_COUNTS["simt"] += 1  # counted only after a successful launch
+        return result
+
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     selection_width = logical_indices.shape[1] - 1  # trailing column is the count
+    # The staged tiles are K and V, so their element size is what the shared-memory
+    # prediction needs; max() in case the two caches ever differ.
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        q.shape[0],
+        k_cache.shape[2],
+        use_prefill_config,
+        selection_width,
+        is_fp8,
+        head_dim=q.shape[2],
+        itemsize=max(k_cache.element_size(), v_cache.element_size()),
     )
+    if redirect:  # triton_p40: same kernel, launch config tuned for sm_61
+        block_n = _splitk_max_block_n(
+            16, q.shape[2], max(k_cache.element_size(), v_cache.element_size())
+        )
+        partial_warps, num_splits = 4, 1
+        num_tiles = triton.cdiv(selection_width, block_n)
+    DISPATCH_COUNTS["triton_p40" if redirect else "triton"] += 1
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:
@@ -775,10 +1085,18 @@ def warmup_qsa_sparse_paged_attention(
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
-    # Every config the dispatch can pick for this group size.
+    # Every config the dispatch can pick for this group size. Geometry comes from
+    # the cache itself, so a warmup can never compile a specialization the real
+    # call would not select.
     profiles = {
         _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
+            num_rows,
+            num_kv_heads,
+            use_prefill_config,
+            selection_width,
+            is_fp8,
+            head_dim=head_dim,
+            itemsize=kv_cache.element_size(),
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
@@ -789,9 +1107,12 @@ def warmup_qsa_sparse_paged_attention(
     # on the kernels, so any value here compiles the only variant.
     num_rows = 16
     num_requests = 16
-    q_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
-    )
+    # Derived from the cache, not hard-coded to bfloat16. The real call sets
+    # `out = empty_like(q)` and asserts `out.dtype == q.dtype`, so a warmup that
+    # pinned the format here would compile a specialization the fp16 path never
+    # executes -- the JIT would then build it inside the first real decode.
+    query_dtype = torch.bfloat16 if is_fp8 else kv_cache.dtype
+    q_ptr = TritonWarmupTensor(query_dtype, shape=(num_rows, num_query_heads, head_dim))
     k_cache_ptr = TritonWarmupTensor(
         cache_dtype,
         shape=tuple(key_cache.shape),
@@ -811,11 +1132,11 @@ def warmup_qsa_sparse_paged_attention(
     )
     token_to_req_ptr = TritonWarmupTensor(torch.int32)
     output_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        query_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     # The output gate is mandatory at runtime; warm the gated specialization.
     output_gate_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        query_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     head_stride = head_dim
     row_stride = num_query_heads * head_dim

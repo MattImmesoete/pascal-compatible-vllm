@@ -21,6 +21,7 @@ from ..common.qsa_cache import (
     QSAKeyStateCache,
     canonical_qsa_rope_positions,
 )
+from .ops.qsa_indexer import qsa_allows_dtype
 from .ops.qsa_prepare import qsa_prepare
 
 if TYPE_CHECKING:
@@ -108,8 +109,10 @@ class QSAIndexer(nn.Module):
         super().__init__()
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if not qsa_allows_dtype(vllm_config.model_config.dtype):
+            raise NotImplementedError(
+                "Qwen4Exp QSA currently requires BF16 or FP16 (FP16 on CUDA only)"
+            )
 
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
@@ -149,13 +152,22 @@ class QSAIndexer(nn.Module):
         cache_prefix = f"{prefix}." if prefix else ""
         # Plain e4m3 without scales: Q and the compressed K are RMSNormed
         # before quantization, and the logits kernels dot fp8 x fp8 directly.
+        # "bf16" (the default) means the 16-bit float the model runs in: the side
+        # caches hold this layer's own projections and are packed beside the main
+        # KV pages, so an FP16 model stores FP16 there. QSAKeyStateCache's RoPE
+        # tail view is element-size arithmetic, identical for both 2-byte formats.
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
             "bf16"
         )
+        model_dtype = vllm_config.model_config.dtype
         if self.indexer_kv_dtype == "fp8":
+            if model_dtype != torch.bfloat16:
+                raise NotImplementedError(
+                    "Qwen4Exp QSA FP8 indexer cache requires a BF16 model"
+                )
             indexer_dtype = torch.float8_e4m3fn
         elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
+            indexer_dtype = model_dtype
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
@@ -164,7 +176,7 @@ class QSAIndexer(nn.Module):
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSAKeyStateCache(
             head_size=self.index_head_dim,
-            dtype=torch.bfloat16,
+            dtype=model_dtype,
             cache_rope_positions=vllm_config.model_config.uses_mrope,
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
