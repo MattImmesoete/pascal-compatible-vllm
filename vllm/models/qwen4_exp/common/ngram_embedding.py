@@ -178,6 +178,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         embedding_dtype: str | None = None,
     ) -> "Qwen4ExpPLEEmbeddingMethod":
         """Select the concrete PLE embedding format for a layer."""
+        if getattr(quant_config, "get_name", lambda: None)() == "pascal_gguf":
+            # get_name() == "pascal_gguf" identifies a PascalGgufConfig.
+            return quant_config.get_ple_embedding_method(prefix)  # type: ignore[union-attr]
         if embedding_dtype == "float8_e4m3fn":
             return Qwen4ExpPLEFp8EmbeddingMethod()
         if quant_config is None:

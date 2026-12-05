@@ -255,3 +255,30 @@ class Qwen3Parser(ParserEngine):
         if not self.thinking_enabled:
             return None, model_output
         return super().extract_reasoning(model_output, request)
+
+
+class Qwen4Parser(Qwen3Parser):
+    """Qwen4: Qwen3's framing, plus Qwen4's own ``reasoning_effort="off"``.
+
+    Qwen4's chat protocol switches thinking off with ``reasoning_effort`` ("off", or
+    the OpenAI value "none") rather than ``enable_thinking``. The API maps the
+    top-level ``reasoning_effort`` to ``enable_thinking``, but a value passed in
+    ``chat_template_kwargs`` would otherwise reach only the renderer, and the
+    answer would be reported as reasoning.
+    """
+
+    CONFIG_NAME = "qwen4"
+
+    def __init__(
+        self,
+        tokenizer: TokenizerLike,
+        tools: list[Tool] | None = None,
+        **kwargs,
+    ) -> None:
+        chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
+        if "enable_thinking" not in chat_kwargs and chat_kwargs.get(
+            "reasoning_effort"
+        ) in ("off", "none"):
+            chat_kwargs["enable_thinking"] = False
+            kwargs["chat_template_kwargs"] = chat_kwargs
+        super().__init__(tokenizer, tools, **kwargs)

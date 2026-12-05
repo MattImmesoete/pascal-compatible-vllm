@@ -211,9 +211,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         engram_config = get_current_vllm_config().engram_config
+        # A method that owns its table (streamed GGUF: gathered on the host from
+        # the file) needs no pinned copy; the device class only calls the method.
         embedding_cls = (
             Qwen4ExpPLEPinnedHostEmbedding
-            if engram_config is not None and engram_config.cpu_offload
+            if engram_config is not None
+            and engram_config.cpu_offload
+            and not getattr(embedding_quant_method, "owns_ple_table", False)
             else Qwen4ExpPLEDeviceEmbedding
         )
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.

@@ -154,6 +154,62 @@ def test_qwen4_exp_mtp_remaps_mixed_precision_layer_indices(backend: str) -> Non
     }
 
 
+def test_qwen4_exp_mtp_drafter_runs_on_last_pp_rank() -> None:
+    """Upstream #60234, second bug: with PP>1 the drafter is built on the LAST
+    rank, where ``is_first_rank`` is False while the inputs are still the
+    embedding-branch ones (``hidden_states`` given, no intermediate tensors).
+    Branching on the rank (the pre-backport code) asserts instead."""
+    from vllm.models.qwen4_exp.nvidia.mtp import (
+        Qwen4ExpMultiTokenPredictor,
+    )
+
+    model = object.__new__(Qwen4ExpMultiTokenPredictor)
+    torch.nn.Module.__init__(model)
+    model.hc_count = 2
+    model.hidden_size = 4
+    model.num_mtp_layers = 1
+    model.use_hc_sequence_parallel = False
+    model.layers = [
+        lambda **kwargs: (
+            kwargs["hidden_states"],
+            kwargs["hidden_states"],
+            torch.zeros(kwargs["hidden_states"].shape[0], 2),
+        ),
+    ]
+    model.hyper_connection_mixer = SimpleNamespace(
+        combine_and_mix=lambda hidden_states, block_output, injection: (
+            hidden_states,
+            hidden_states.unflatten(-1, (2, 4)).mean(-2),
+            None,
+        ),
+    )
+    model.pre_fc_norm_embedding = lambda x: x
+    model.fc_embedding = lambda x: x
+    model.pre_fc_norm_hidden = lambda x: x
+    model.fc_hidden = lambda x: x
+    multi_hidden = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    inputs_embeds = torch.zeros(2, 4)
+    pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+
+    with patch(
+        "vllm.models.qwen4_exp.nvidia.mtp.get_pp_group",
+        return_value=pp_group,
+    ):
+        sample_hidden, returned_multi_hidden = model.forward(
+            input_ids=None,
+            positions=torch.arange(2),
+            hidden_states=multi_hidden,
+            intermediate_tensors=None,
+            inputs_embeds=inputs_embeds,
+        )
+
+    torch.testing.assert_close(
+        sample_hidden,
+        multi_hidden.unflatten(-1, (2, 4)).mean(dim=-2),
+    )
+    torch.testing.assert_close(returned_multi_hidden, multi_hidden)
+
+
 @pytest.mark.parametrize("wrapped_config", [False, True])
 def test_qwen4_exp_mtp_override_sets_draft_config(
     wrapped_config: bool,
@@ -180,24 +236,58 @@ def test_qwen4_exp_mtp_override_sets_draft_config(
     assert draft_config.n_predict == 1
 
 
-@pytest.mark.parametrize("ple_layer_ids", [[1], []])
-def test_qwen4_exp_rejects_pipeline_parallel_only_with_ple(ple_layer_ids) -> None:
-    """PLE needs raw input_ids, which non-first pipeline ranks never see. The
-    rest of the architecture is PP-capable, so the refusal must be conditional
-    -- and must land before the engine spends time loading weights."""
+@pytest.mark.parametrize(
+    "cuda,cap,pp,ple,refused",
+    [
+        # PP=1 is never affected, on any platform.
+        (False, None, 1, [1], False),
+        (True, (8, 6), 1, [1], False),
+        # PP>1 + PLE: accepted on every platform since 2026-11-18 (the fork's
+        # support has no architecture-specific code).
+        (True, (8, 6), 2, [1], False),
+        (True, (9, 0), 2, [1], False),
+        (True, (6, 1), 2, [1], False),
+        # No PLE: the guard is inert even off-Pascal.
+        (True, (8, 6), 2, [], False),
+        # A platform that cannot report a capability (CPU construction, XPU)
+        # keeps the config constructible.
+        (False, None, 2, [1], False),
+    ],
+)
+def test_qwen4_exp_accepts_pipeline_parallel_with_ple(
+    monkeypatch, cuda, cap, pp, ple, refused
+) -> None:
+    """PLE no longer forces PP=1: the PLE layer runs on the stage that owns it."""
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda *a, **k: None if cap is None else DeviceCapability(*cap),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: cuda)
+
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=_text_config(ple_layer_ids=ple_layer_ids),
+            hf_text_config=_text_config(ple_layer_ids=ple),
             multimodal_config=None,
         ),
-        parallel_config=ParallelConfig(pipeline_parallel_size=2),
+        # a real ParallelConfig refuses a world size above the host's GPU count
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp,
+            enable_dbo=False,
+            ubatch_size=1,
+            use_sequence_parallel_moe=False,
+        ),
         speculative_config=None,
     )
     with patch.object(
         Qwen3_5ForConditionalGenerationConfig, "verify_and_update_config"
     ):
-        if ple_layer_ids:
-            with pytest.raises(NotImplementedError, match="pipeline_parallel_size=1"):
+        if refused:
+            with pytest.raises(NotImplementedError, match="Pascal"):
                 Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(
                     vllm_config
                 )
