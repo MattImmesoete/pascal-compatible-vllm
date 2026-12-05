@@ -172,6 +172,10 @@ async def _readable(loop: asyncio.AbstractEventLoop, sock: socket.socket) -> Non
         loop.remove_reader(sock)
 
 
+SHUTDOWN_CONNECTION_GRACE_S = 5
+"""Seconds uvicorn waits for open connections once the engine has stopped."""
+
+
 async def serve_http(
     app: FastAPI,
     sock: socket.socket | None,
@@ -277,6 +281,12 @@ async def serve_http(
                 None, partial(engine_client.shutdown, timeout=timeout)
             )
             logger.info_once("[shutdown] API server: engine client stopped")
+
+            # The engine is gone, so open streams can no longer progress.
+            # Without a bound uvicorn waits for them forever and the
+            # process never exits.
+            if config.timeout_graceful_shutdown is None:
+                config.timeout_graceful_shutdown = SHUTDOWN_CONNECTION_GRACE_S
 
         server.should_exit = True
         logger.info_once("[shutdown] API server: signalling HTTP server shutdown")

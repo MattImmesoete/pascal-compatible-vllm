@@ -1005,7 +1005,37 @@ class WorkerProc:
         else:
             result = (WorkerProc.ResponseStatus.SUCCESS, output)
         if (response_mq := self.worker_response_mq) is not None:
-            response_mq.enqueue(result)
+            try:
+                response_mq.enqueue(result)
+            except (pickle.PicklingError, TypeError, AttributeError) as e:
+                # A result that cannot be pickled (e.g. a model object whose
+                # parameters carry nested weight-loader closures) must not
+                # propagate out of here: it would kill the calling output
+                # thread and leave the parent waiting for a response that is
+                # never sent. The failed dump happens before any shm write,
+                # so the queue is still consistent and we can report the
+                # failure as a normal worker response instead.
+                #
+                # The scope is deliberately NARROW (finding F12): these are
+                # the classes pickle.dumps can raise while serialising the
+                # result, and pickle.dumps runs before MessageQueue.enqueue
+                # touches shared memory. A timeout or socket error raised
+                # AFTER `acquire_write` has begun writing a slot must NOT be
+                # caught -- enqueuing a second message here could corrupt a
+                # half-written slot; such failures propagate to the output
+                # thread, which tears the connection down instead.
+                logger.error(
+                    "Failed to pickle RPC result of type %s: %s",
+                    type(output).__name__,
+                    e,
+                )
+                response_mq.enqueue(
+                    (
+                        WorkerProc.ResponseStatus.FAILURE,
+                        f"RPC result of type {type(output).__name__} could "
+                        f"not be pickled for transport: {e}",
+                    )
+                )
 
     def handle_output(self, output: Any):
         """Handles output from the worker. If async scheduling is enabled,

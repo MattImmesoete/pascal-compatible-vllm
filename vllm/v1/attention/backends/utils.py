@@ -264,9 +264,10 @@ def resolve_kv_cache_layout(
     """Resolve one KV cache layout for the whole model.
 
     Runs once in the engine core. Every worker reports the layouts its backends
-    support, most preferred first (``get_supported_kv_cache_layouts``); all
-    ranks run the same backends, so their lists must agree. Specs mixing HNC
-    shapes narrow the candidates to block-compact layouts. An explicit
+    support, most preferred first (``get_supported_kv_cache_layouts``); pipeline
+    stages with different layer types may differ, so the model-wide layout is
+    chosen among those every worker supports, in the first worker's order. Specs
+    mixing HNC shapes narrow the candidates to block-compact layouts. An explicit
     ``VLLM_KV_CACHE_LAYOUT`` must be one of the candidates or resolution fails,
     with the legacy ``NHD``/``HND`` names as aliases for ``LBNHC``/``LBHNC``; the
     connector's preference is used when compatible and dropped with a warning
@@ -282,10 +283,15 @@ def resolve_kv_cache_layout(
     assert supported_layouts and all(supported_layouts), (
         "No worker reported supported KV cache layouts."
     )
-    assert all(names == supported_layouts[0] for names in supported_layouts[1:]), (
-        f"Workers disagree on supported KV cache layouts: {supported_layouts}."
+    common = [
+        name
+        for name in supported_layouts[0]
+        if all(name in names for names in supported_layouts[1:])
+    ]
+    assert common, (
+        f"No KV cache layout is supported by every worker: {supported_layouts}."
     )
-    candidates = [_layout_from_name(name) for name in supported_layouts[0]]
+    candidates = [_layout_from_name(name) for name in common]
 
     # A block-compact layout means the block is densely packed in memory, so any mix of
     # specs can re-interpret HNC with different sizes as long as the total number of
