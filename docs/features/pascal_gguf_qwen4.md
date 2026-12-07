@@ -21,7 +21,8 @@ vllm serve /path/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
 As with any GGUF in vLLM, the model is the first shard and `--tokenizer` is the base model (a Hugging Face repo id or a
 local download). Weights and model configuration come from the GGUF; tokenizer, chat protocol and generation defaults
 from the base model. No remote code runs: prompts are rendered by Qwen's own Python chat protocol (vendored), so a
-control marker typed inside a message stays text. The GGUF holds the language model only (no vision).
+control marker typed inside a message stays text. The language-model GGUF has no vision tower; images need the
+separate projector file ([Image input](#image-input)).
 
 * `--reasoning-parser qwen4` returns the think block as `reasoning`. Thinking is controlled with `reasoning_effort`:
   the request's `reasoning_effort` takes the OpenAI values (`none`, `minimal`, `medium` and `max` map to Qwen's `off`,
@@ -34,16 +35,38 @@ control marker typed inside a message stays text. The GGUF holds the language mo
   benchmark it sped up one to eight concurrent requests; 16 and 32 were not measured with MTP. The draft model still
   runs at batches where it does not draft, and each request holds more KV cache.
 
+### Image input
+
+Experimental. Unsloth ships the vision tower as a second GGUF next to the model (`mmproj-F16.gguf`; `BF16` and `F32`
+files load too). Name it with `--hf-overrides` (or `PASCAL_GGUF_MMPROJ`):
+
+```bash
+vllm serve /path/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --tokenizer Qwen/Qwen4-35B-A3B -pp 2 \
+    --hf-overrides '{"pascal_gguf_mmproj": "/path/mmproj-F16.gguf"}' \
+    --mm-processor-kwargs '{"size": {"longest_edge": 1048576, "shortest_edge": 65536}}' \
+    --limit-mm-per-prompt '{"image": {"count": 8, "width": 1024, "height": 1024}}'
+```
+
+* `--limit-mm-per-prompt` counts the images of the whole prompt, so of the whole conversation a client sends back, not
+  of one message. A request over the count is rejected with HTTP 400. Set it to the longest image history you need
+  (vLLM's default is 999).
+* `--mm-processor-kwargs` is what bounds image size: larger images are scaled down to `longest_edge` pixels in total.
+  Keep it. Without a cap, a 2048x2048 image ran a 24 GB P40 out of memory at `--gpu-memory-utilization 0.95`.
+  The `width` and `height` of `--limit-mm-per-prompt` only size the start-up memory profile.
+* The tower runs in FP32 on Pascal cards (FP16 arithmetic is very slow there): a 1024x1024 image took about 3 s on a
+  P40 against 14 s in FP16. `PASCAL_GGUF_VISION_DTYPE` overrides it. The tower lives on the first pipeline stage.
+* Not tested: video (limited to 0), images together with MTP.
+
 ### Engine arguments set by default
 
 Applied only when not given on the command line:
 
 | Argument | Default | Why |
 | --- | --- | --- |
-| `--no-enable-prefix-caching` | prefix caching off | not supported by this path's attention caches |
+| `--no-enable-prefix-caching` | prefix caching off | see [Prefix caching](#prefix-caching) |
 | `--max-num-batched-tokens` | 512 with `-pp` > 1; vLLM's own value on one card | chunks of one prompt overlap across pipeline stages |
 | compilation | mode `NONE`, CUDA graphs `FULL_DECODE_ONLY` | the decode graph is split at host-driven expert calls |
-| `--language-model-only` | on | the GGUF has no vision tower |
+| `--language-model-only` | on, unless a vision projector is given | the language-model GGUF has no vision tower |
 | `NCCL_P2P_DISABLE=1` | multi-GPU with a Pascal card | peer-to-peer copies between P40s return zeros |
 
 ### Expert placement
@@ -65,6 +88,22 @@ Teacher-forced log-probabilities on three prompts (392, 399 and 2,999 positions)
 reference. Speculative (MTP) decoding is as close to the reference as plain decoding. All expert kernels of this path are
 bit-identical to each other.
 
+## Prefix caching
+
+Off by default; `--enable-prefix-caching` turns it on (experimental). It reuses whole blocks of 1,056 tokens, from
+points where an earlier request saved the recurrent state, so short prompts get no reuse. Checked on two P40s without
+speculative decoding, comparing each cached request with the same request computed from scratch:
+
+* Reusing blocks computed by prefill gave bit-identical log-probabilities (up to 129,888 cached tokens; also with an
+  image in the prompt, and after cache eviction).
+* Reusing blocks written during decoding (the next turn of a conversation) differed by 0.024 in mean absolute
+  log-probability over 299 positions, about what the decode and prefill kernels differ by.
+* **Known problem:** when the KV cache is too small for the running requests, preemption with prefix caching thrashed
+  (420 preemptions for four requests in a deliberately tiny 26k-token cache, against 3 with caching off), and the
+  outputs after preemption missed the agreement threshold (87% of positions had the same top token, threshold 90%;
+  95% with caching off). Size `--max-model-len` and `--max-num-seqs` so the cache does not run out, or leave prefix
+  caching off.
+
 ## Performance
 
 Two Tesla P40 (250 W, PCIe 3.0 x16 + x8), `-pp 2`, against llama.cpp with the same memory reservations: 179 total
@@ -79,6 +118,6 @@ output token; llama.cpp 44.1), about 1,000 prompt tokens/s of prefill under load
 * Host RAM: the GGUF (about 24 GiB) is read through the page cache; with `PASCAL_GGUF_PIN_MMAP=1` the expert pages stay
   locked.
 * Measured context: a 57k-token prompt with `--max-model-len 65536` (two P40s).
-* Prefix caching is not supported.
+* Prefix caching is opt-in and experimental ([Prefix caching](#prefix-caching)).
 * With the transformers versions used here, start-up logs "Error parsing config ... qwen4_moe" while reading the base
   model's own `config.json` (the tokenizer loader tries it); this is harmless.

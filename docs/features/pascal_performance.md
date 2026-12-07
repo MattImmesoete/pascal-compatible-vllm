@@ -8,8 +8,9 @@ configurations are measured.
 > **Known limits.**
 >
 > * Two validated model architectures: Qwen4-35B-A3B and ERNIE 5.5. Other GGUF models do not run on this path yet.
-> * Text only: no vision or other multimodal input.
-> * No prefix caching for these models yet: every prompt is computed in full, also in multi-turn conversations.
+> * All figures are text-only; image input (Qwen4) is experimental and not benchmarked.
+> * All figures are with prefix caching off (the default), so every prompt is computed in full. Prefix caching is
+>   [opt-in and experimental](pascal_gguf_qwen4.md#prefix-caching) for Qwen4 and was not benchmarked.
 > * The MTP (speculative decoding) figures are an upper bound: they come from random prompts that accept most drafts.
 > * One hardware configuration measured: two Tesla P40s in one host (see [Hardware](#hardware)).
 > * Source build only: no precompiled wheel ([install](pascal_install.md)).
@@ -114,9 +115,9 @@ best for every use:
 
 * **KV cache precision.** Both engines ran with an FP16 KV cache. A q8_0 KV cache (`-ctk q8_0 -ctv q8_0`) is common on
   P40s and was not measured.
-* **Prompt cache.** llama.cpp ran with `--no-cache-prompt` to match this fork, which has no prefix caching for Qwen4
-  yet. In real multi-turn agent loops llama.cpp's prompt cache (`--cache-prompt`, `--cache-reuse`) skips the repeated
-  prefix, and this fork recomputes it.
+* **Prompt cache.** llama.cpp ran with `--no-cache-prompt` to match this fork's default, which has prefix caching off
+  for Qwen4. In real multi-turn agent loops llama.cpp's prompt cache (`--cache-prompt`, `--cache-reuse`) skips the repeated
+  prefix, and this fork recomputes it unless prefix caching is turned on.
 * **Shared pool.** Holding one shared 163,840-token pool lowers llama.cpp's concurrent prefill compared with smaller
   per-slot caches: in an earlier run of this project with different reservations (32 separate slots of 9,216 tokens)
   and different prompts per engine, llama.cpp prefilled about 1,200 prompt tokens/s under load, against 902-991 with

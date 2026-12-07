@@ -67,7 +67,8 @@ class DraftConfigOverride:
 
 
 # Engine arguments the reference launch needs, applied when the user left them unset.
-#   prefix caching: not supported by the compressed/sparse attention caches of this path.
+#   prefix caching: off by default. Opt-in is checked for Qwen4 (docs/features/pascal_gguf_qwen4.md), but with
+#     it an exhausted KV cache preempts far more often; not checked for ERNIE or with speculative decoding.
 #   512-token prefill chunks: chunks of one prompt overlap across pipeline stages
 #     (ERNIE on three stages and Qwen4 on two measured fastest at 512) and fit the
 #     activation peak of a 24 GB card. Qwen4 on one card keeps vLLM's own default
@@ -286,8 +287,9 @@ def apply_engine_defaults(args: EngineArgs, model_config: ModelConfig) -> list[s
         applied.append("enable_prefix_caching=False")
     elif args.enable_prefix_caching:
         logger.warning(
-            "Prefix caching is not supported by the streamed-GGUF path; "
-            "pass --no-enable-prefix-caching if start-up or output fails"
+            "Prefix caching is experimental on the streamed-GGUF path (checked for Qwen4 without "
+            "speculative decoding). When the KV cache runs out it preempts far more often; "
+            "see docs/features/pascal_gguf_qwen4.md"
         )
     arch = gguf_architecture(gguf_path)
     if args.max_num_batched_tokens is None and (
