@@ -80,6 +80,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -1019,12 +1020,26 @@ class Qwen4ExpForConditionalGeneration(
             self._tokenizer = None
             self.visual = StageMissingLayer("vision_tower")
             self._tower_model_names = []
+        elif not get_pp_group().is_first_rank:
+            # The encoder only runs on the first pipeline stage (see the model
+            # runner), so later stages hold no tower weights; memory profiling
+            # still calls embed_multimodal on them (see :meth:`embed_multimodal`).
+            self.use_data_parallel = False
+            self.is_multimodal_pruning_enabled = False
+            self.video_pruning_method = None
+            self.video_pruning_rate = 0.0
+            self._tokenizer = None
+            self.visual = StageMissingLayer("vision_tower")
+            self._tower_model_names = []
         else:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
             self._init_video_pruning(multimodal_config)
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
-            with self._mark_tower_model(vllm_config, {"image", "video"}):
+            with (
+                self._mark_tower_model(vllm_config, {"image", "video"}),
+                set_default_torch_dtype(self._vision_dtype(quant_config)),
+            ):
                 self.visual = Qwen3_VisionTransformer(
                     config.vision_config,
                     norm_eps=config.text_config.rms_norm_eps,
@@ -1113,6 +1128,38 @@ class Qwen4ExpForConditionalGeneration(
         if deepstack_input_embeds is not None:
             self._set_deepstack_input_embeds(deepstack_input_embeds)
         return inputs_embeds
+
+    def _vision_dtype(self, quant_config) -> torch.dtype:
+        """Tower dtype: the model's, except sm_61 on the streamed-GGUF path (fp32)."""
+        dtype = self.model_config.dtype
+        if quant_config is not None and quant_config.get_name() == "pascal_gguf":
+            from vllm.model_executor.layers.quantization.pascal_gguf.mmproj import (
+                vision_dtype,
+            )
+
+            return vision_dtype(dtype)
+        return dtype
+
+    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
+        if self.language_model_only:
+            return super().embed_multimodal(**kwargs)
+        if not isinstance(self.visual, StageMissingLayer):
+            embeds = super().embed_multimodal(**kwargs)
+            if embeds is None or self.visual.dtype == self.model_config.dtype:
+                return embeds
+            # the tower computes in another dtype (fp32 on sm_61): hand over the LM's
+            return tuple(e.to(self.model_config.dtype) for e in embeds)
+        # A stage without the tower is only asked for embeddings by the memory
+        # profiler: answer with one empty (0, hidden) tensor per item so its
+        # shape checks pass; nothing is computed or allocated.
+        inputs_by_modality = self._parse_and_validate_multimodal_inputs(**kwargs)
+        hidden = self.config.text_config.hidden_size
+        dtype = self.model_config.dtype
+        return tuple(
+            torch.empty(0, hidden, dtype=dtype)
+            for modality, inputs in inputs_by_modality.items()
+            for _ in range(len(inputs[f"{modality}_grid_thw"]))
+        )
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()

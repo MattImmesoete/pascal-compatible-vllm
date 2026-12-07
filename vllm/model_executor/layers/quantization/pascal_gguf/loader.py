@@ -12,6 +12,7 @@ Nothing is silently skipped: every GGUF tensor must be classified, and every mod
 parameter must be either loaded or in :data:`VIRTUAL_PARAM_SUFFIXES`.
 """
 
+import itertools
 import json
 import os
 
@@ -126,9 +127,13 @@ class PascalGgufModelLoader(BaseModelLoader):
                 fp16_bytes / 2**30,
                 q_bytes / 2**30,
             )
-        loaded = model.load_weights(
-            arch.iter_dense(rt.model, text_cfg, device, ledger, keep_quantized=keep)
+        weights = arch.iter_dense(
+            rt.model, text_cfg, device, ledger, keep_quantized=keep
         )
+        mmproj = self._mmproj_weights(model, model_config, device)
+        if mmproj is not None:
+            weights = itertools.chain(weights, mmproj)
+        loaded = model.load_weights(weights)
         if loaded is None:
             raise RuntimeError("model.load_weights did not report loaded parameters")
         params = {n for n, _ in model.named_parameters()}
@@ -180,6 +185,31 @@ class PascalGgufModelLoader(BaseModelLoader):
         if path:
             with open(path, "w") as f:
                 json.dump(self.report, f, indent=1)
+
+    @staticmethod
+    def _mmproj_weights(model: nn.Module, model_config: ModelConfig, device):
+        """The vision tower's weights from the projector GGUF, or None when none are to be loaded: the option is
+        off, or this pipeline stage holds no tower (it lives on the first stage, where the encoder runs)."""
+        quant = getattr(model_config.hf_config, "quantization_config", None)
+        path = quant.get("mmproj_path") if isinstance(quant, dict) else None
+        if not path:
+            return None
+        from vllm.model_executor.models.utils import StageMissingLayer
+
+        visual = getattr(model, "visual", None)
+        if visual is None or isinstance(visual, StageMissingLayer):
+            logger.info(
+                "pascal_gguf: no vision tower on this rank; projector %s not loaded",
+                path,
+            )
+            return None
+        from .mmproj import iter_mmproj_weights, open_mmproj
+
+        dtype = (
+            visual.dtype
+        )  # the tower's resident dtype (fp32 on sm_61, see vision_dtype)
+        logger.info("pascal_gguf: loading the vision tower (%s) from %s", dtype, path)
+        return iter_mmproj_weights(open_mmproj(path), device, dtype)
 
     def _load_mtp_draft(self, model: nn.Module, rt, text_cfg: dict) -> None:
         """Loads the MTP head stored in the GGUF into the draft model; its routed experts stay in the expert store."""

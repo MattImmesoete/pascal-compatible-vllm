@@ -42,6 +42,10 @@ CONFIG_FROM_GGUF = ("ernie5_5", "qwen4exp")
 # Flat hf_overrides key that carries the GGUF path to the config parser (nested dict
 # overrides are applied after parsing, so they cannot carry it).
 PATH_KEY = "pascal_gguf_path"
+# Same mechanism for the optional vision projector GGUF (``--hf-overrides '{"pascal_gguf_mmproj": "<file>"}'``);
+# ``$PASCAL_GGUF_MMPROJ`` names it too. Absent: the language-model-only path is unchanged.
+MMPROJ_KEY = "pascal_gguf_mmproj"
+MMPROJ_ENV = "PASCAL_GGUF_MMPROJ"
 
 
 class DraftConfigOverride:
@@ -138,6 +142,9 @@ class PascalGgufConfigParser(ConfigParserBase):
         from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
         config_dict = dict(config_dict_from_gguf(gguf_path))
+        mmproj = overrides.get(MMPROJ_KEY) if isinstance(overrides, dict) else None
+        if mmproj:
+            config_dict = _with_vision_tower(config_dict, str(mmproj))
         model_type = config_dict["model_type"]
         if model_type in _CONFIG_REGISTRY:
             config_cls = _CONFIG_REGISTRY[model_type]
@@ -147,6 +154,20 @@ class PascalGgufConfigParser(ConfigParserBase):
             config_cls = CONFIG_MAPPING[model_type]
         config = config_cls.from_dict(config_dict, name_or_path=str(model))
         return config_dict, config
+
+
+def _with_vision_tower(config_dict: dict[str, Any], mmproj: str) -> dict[str, Any]:
+    """``config_dict`` extended with the vision tower described by the projector GGUF."""
+    from .mmproj import open_mmproj, vision_config_from_mmproj
+
+    config_dict = dict(config_dict)
+    config_dict["vision_config"] = vision_config_from_mmproj(open_mmproj(mmproj))
+    config_dict["language_model_only"] = False
+    config_dict["quantization_config"] = {
+        **config_dict["quantization_config"],
+        "mmproj_path": mmproj,
+    }
+    return config_dict
 
 
 def resolve_gguf_reference(args: EngineArgs) -> bool:
@@ -185,10 +206,11 @@ def resolve_gguf_reference(args: EngineArgs) -> bool:
     if callable(overrides):
         raise ValueError(f"{args.model}: hf_overrides must be a dict for a GGUF file")
     args.hf_overrides = {**(overrides or {}), PATH_KEY: gguf_path}
+    mmproj = _resolve_mmproj(args, arch)
     if not args.served_model_name:
         args.served_model_name = str(args.model)
     args.model_weights = args.model_weights or gguf_path
-    if arch == "qwen4exp" and not args.language_model_only:
+    if arch == "qwen4exp" and not mmproj and not args.language_model_only:
         # the GGUF holds the language model only (the vision tower ships as a separate mmproj file)
         args.language_model_only = True
     if not args.tokenizer:
@@ -199,6 +221,47 @@ def resolve_gguf_reference(args: EngineArgs) -> bool:
         "Serving %s GGUF %s with config/tokenizer from %s", arch, gguf_path, source
     )
     return True
+
+
+def _resolve_mmproj(args: EngineArgs, arch: str) -> str | None:
+    """Validates the projector GGUF named by ``hf_overrides`` or ``$PASCAL_GGUF_MMPROJ`` and records its
+    absolute path in ``args.hf_overrides``; returns it (None when the option is off).
+
+    Image input is then enabled (the language-model-only default is not applied) and video stays disabled
+    unless ``--limit-mm-per-prompt`` names it.
+
+    Raises:
+        ValueError: If the architecture has no vision support, the file is missing or not a supported
+            projector, or ``--language-model-only`` contradicts it.
+
+    """
+    from .mmproj import open_mmproj
+
+    overrides = args.hf_overrides if isinstance(args.hf_overrides, dict) else {}
+    path = overrides.get(MMPROJ_KEY) or os.environ.get(MMPROJ_ENV)
+    if not path:
+        return None
+    if arch != "qwen4exp":
+        raise ValueError(
+            f"a vision projector is only supported for qwen4exp GGUFs, not {arch}"
+        )
+    if args.language_model_only:
+        raise ValueError(
+            "--language-model-only contradicts a vision projector (pascal_gguf_mmproj)"
+        )
+    path = os.path.abspath(str(path))
+    if not os.path.isfile(path):
+        raise ValueError(f"vision projector {path} does not exist")
+    open_mmproj(path)
+    args.hf_overrides = {**args.hf_overrides, MMPROJ_KEY: path}
+    limits = dict(args.limit_mm_per_prompt or {})
+    limits.setdefault("video", 0)
+    args.limit_mm_per_prompt = limits
+    logger.info(
+        "Vision projector %s enabled (images only unless --limit-mm-per-prompt says otherwise)",
+        path,
+    )
+    return path
 
 
 def _gguf_path(model_config: ModelConfig) -> str | None:
