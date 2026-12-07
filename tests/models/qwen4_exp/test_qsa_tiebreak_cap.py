@@ -79,3 +79,25 @@ def test_selection_unaffected_by_the_cap() -> None:
         count_bad=True,
     )
     assert torch.equal(out_capped, out_uncapped)
+
+
+def test_tiebreak_row_slicing_is_identical(monkeypatch):
+    """Slicing bounds the repair's temporaries (long-context OOM) without changing it."""
+    import torch
+
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as m
+
+    torch.manual_seed(0)
+    rows, width, k = 37, 300, 16
+    logits = torch.randint(0, 6, (rows, width)).float()  # many ties
+    vis = torch.randint(1, width + 1, (rows,), dtype=torch.int32)
+    base = torch.full((rows, k), -1, dtype=torch.int32)
+    for r in range(rows):
+        v = int(vis[r])
+        n = min(k, v)
+        base[r, :n] = torch.topk(logits[r, :v], n).indices.int()
+    whole, sliced = base.clone(), base.clone()
+    m.deterministic_topk_order(logits, vis, whole)
+    monkeypatch.setattr(m, "_TIEBREAK_SLICE_BYTES", width * 4 * 5)
+    m.deterministic_topk_order(logits, vis, sliced)
+    assert torch.equal(whole, sliced)

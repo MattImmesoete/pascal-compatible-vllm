@@ -683,6 +683,49 @@ def deterministic_topk_order(
 
     """
     rows, width = logits.shape
+    # The repair below makes about ten temporaries the size of ``logits`` (int32
+    # cumsums, masks). ``logits`` can be hundreds of MB at long context, so work in
+    # row slices: the transient stays near _TIEBREAK_SLICE_BYTES per temporary, a
+    # peak memory profiling at short context never sees (rows are independent, so
+    # the result is identical).
+    slice_rows = max(1, _TIEBREAK_SLICE_BYTES // (width * 4))
+    if rows > slice_rows:
+        bad = []
+        for lo in range(0, rows, slice_rows):
+            hi = min(lo + slice_rows, rows)
+            bad.append(
+                _deterministic_topk_order_slice(
+                    logits[lo:hi], visible_blocks[lo:hi], block_indices[lo:hi]
+                )
+            )
+        _record_tiebreak_bad(sum(bad), count_bad)
+        return
+    _record_tiebreak_bad(
+        _deterministic_topk_order_slice(logits, visible_blocks, block_indices),
+        count_bad,
+    )
+
+
+# Bytes of logits per slice in deterministic_topk_order (temporaries ~4x this).
+_TIEBREAK_SLICE_BYTES = 16 * 1024 * 1024
+
+
+def _record_tiebreak_bad(bad: torch.Tensor, count_bad: bool) -> None:
+    if count_bad:  # off for decode: no host-side list growth, graph-capture safe
+        if len(_TIEBREAK_BAD) >= _TIEBREAK_BAD_CAP:
+            del _TIEBREAK_BAD[0]
+        _TIEBREAK_BAD.append(bad)
+        _TIEBREAK_BAD_TOTAL[0] += 1
+        TIEBREAK_CALLS[0] += 1
+
+
+def _deterministic_topk_order_slice(
+    logits: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    block_indices: torch.Tensor,
+) -> torch.Tensor:
+    """One row slice of ``deterministic_topk_order``; returns the bad-row count."""
+    rows, width = logits.shape
     k = block_indices.shape[1]
     col = torch.arange(width, device=logits.device, dtype=torch.int32)[None, :]
     vis = visible_blocks[:, None]
@@ -702,12 +745,7 @@ def deterministic_topk_order(
     out.scatter_(1, dest.long(), col.expand(rows, width))
     block_indices.copy_(out[:, :k])
     expected = torch.minimum(visible_blocks, torch.full_like(visible_blocks, k))
-    if count_bad:  # off for decode: no host-side list growth, graph-capture safe
-        if len(_TIEBREAK_BAD) >= _TIEBREAK_BAD_CAP:
-            del _TIEBREAK_BAD[0]
-        _TIEBREAK_BAD.append((keep.sum(dim=1, dtype=torch.int32) != expected).sum())
-        _TIEBREAK_BAD_TOTAL[0] += 1
-        TIEBREAK_CALLS[0] += 1
+    return (keep.sum(dim=1, dtype=torch.int32) != expected).sum()
 
 
 def tiebreak_bad_rows() -> int:
