@@ -88,20 +88,31 @@ Teacher-forced log-probabilities on three prompts (392, 399 and 2,999 positions)
 reference. Speculative (MTP) decoding is as close to the reference as plain decoding. All expert kernels of this path are
 bit-identical to each other.
 
-## DP4A expert kernel (prefill)
+## DP4A kernels (prefill)
 
-Experimental, off by default: `PASCAL_GGUF_EXPERT_DP4A=1`. The routed experts stored in Q4_K or Q5_K take int8
-activations (rounded per 32 values, as llama.cpp does) and multiply with DP4A. It applies on Pascal (sm_61) to calls
-of 64 tokens or more, so prompt processing; decode keeps FP32 activations. Q6_K experts and the dense layers are not
-covered. Measured on two P40s:
+Experimental, off by default. Both round activations to int8 per 32 values (as llama.cpp does) and multiply with DP4A,
+on Pascal (sm_61) only; decode keeps FP32 activations.
 
-* **Speed:** prefill 1,264 against 927 tokens/s on a 32k prompt (+36%); decode unchanged. For the expert kernel alone,
-  about 3x at 512-token chunks.
-* **Accuracy:** against llama.cpp with exact arithmetic on three prompts, mean absolute log-probability difference
-  0.128 / 0.084 / 0.094 (without: 0.158 / 0.083 / 0.088). On 40k- and 130k-token documents the loss rose by about 0.1%,
-  and the same planted facts were recalled.
-* Outputs are no longer independent of how tokens are batched: a token computed in a call under 64 tokens has exact
-  activations. In the prefix-cache check, cached and uncached requests still matched exactly.
+* `PASCAL_GGUF_EXPERT_DP4A=1`: the routed experts (Q4_K, Q5_K, Q6_K). With every expert on the GPUs it applies to
+  calls of 256 tokens or more (smaller calls use another expert kernel, which has no DP4A path).
+* `PASCAL_GGUF_DENSE_DP4A=1`: the quantized (Q8_0) dense layers, from 64 tokens per call. The LM head and the FP16
+  linears are not covered.
+
+These cut-offs are provisional choices that were not tuned on the engine.
+
+| Two P40s, prefill of a 32k prompt | tokens/s |
+| --- | --- |
+| both off | 927 |
+| dense | 1,008 |
+| experts | 1,395 |
+| both | 1,587 |
+
+* Decode speed is unchanged.
+* Accuracy: against llama.cpp with exact arithmetic on three prompts, mean absolute log-probability difference
+  0.155 / 0.100 / 0.093 with both (off: 0.158 / 0.083 / 0.088). On 40k- and 130k-token documents the loss rose by at
+  most 0.17%, and the same planted facts were recalled.
+* Outputs are no longer independent of how tokens are batched: a token computed in a call below a cut-off has exact
+  activations. In the prefix-cache check (with the int8 KV cache), cached and uncached requests matched exactly.
 
 ## 8-bit KV cache
 

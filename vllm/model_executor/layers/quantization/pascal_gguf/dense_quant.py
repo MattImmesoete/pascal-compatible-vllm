@@ -188,6 +188,40 @@ def small_m_max(device=None) -> int:
     return _SMALL_M_BY_CC[idx]
 
 
+# Smallest token count the DP4A GEMM serves. Provisional, from a kernel
+# micro-benchmark only (P40, 2026-12-08, Qwen4 shapes, activation rounding
+# included): vs dequantize + F.linear it is 0.5-1.1x as fast at M=8, 1.2-3.1x at
+# M=64 and 2.0-2.7x at M=512 (through apply(), the 1024 x 2048 layer is at parity at
+# M=64). 64 also keeps decode batches below 64 tokens on the exact paths.
+DP4A_MIN_M = 64
+
+
+def dp4a_wanted(g: int, x: torch.Tensor, m: int) -> bool:
+    """Whether this call uses the DP4A GEMM.
+
+    Opt-in (``PASCAL_GGUF_DENSE_DP4A=1``): activations are rounded to int8 per 32
+    values, so outputs differ from the exact paths by that rounding. sm_61 only,
+    Q8_0 (G = 32) only, never inside a CUDA graph capture.
+    """
+    return (
+        os.environ.get("PASCAL_GGUF_DENSE_DP4A") == "1"
+        and g == 32
+        and m >= DP4A_MIN_M
+        and x.dtype == torch.float16
+        and torch.cuda.get_device_capability(x.device) == (6, 1)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def dq_dp4a(codes: torch.Tensor, scales: torch.Tensor, x: torch.Tensor):
+    """fp16 [M, N] = x . W^T (G = 32) with int8-rounded activations (DP4A)."""
+    if not x.is_contiguous() or x.data_ptr() % 16:
+        x = x.clone(memory_format=torch.contiguous_format)
+    y = torch.empty(x.shape[0], codes.shape[0], dtype=torch.float16, device=x.device)
+    load_ext().dq_dp4a(codes, scales, x, y)
+    return y
+
+
 def kernel_config(n: int, k: int, m: int) -> tuple[int, int, int]:
     """(mt, r, ks) for an [n, k] weight and m tokens (D3-3 K1 sweep winners). KS depends on the shape only, so a
     token's result does not depend on how many other tokens share the call: decode is batch-invariant up to
@@ -207,6 +241,8 @@ class PascalGgufDenseLinearMethod(LinearMethodBase):
 
     Small token counts (decode) use the small-M kernel; larger calls dequantize into a bounded fp16 workspace that is
     bit-identical to the weight the unquantized path loads and call the same ``F.linear``.
+    With ``PASCAL_GGUF_DENSE_DP4A=1`` (sm_61), calls of at least ``DP4A_MIN_M``
+    tokens use the int8-activation GEMM instead.
     """
 
     # fp16 workspace bound per call (80 MiB). Must cover every dense linear layer (largest: QSA qkv_proj 13312 x 2560 =
@@ -280,6 +316,11 @@ class PascalGgufDenseLinearMethod(LinearMethodBase):
                 xin = xin.contiguous()
             y = torch.empty(m, n, dtype=torch.float16, device=x.device)
             load_ext().dq_small(codes, scales, self.g, xin, y, mt, r, ks)
+            if bias is not None:
+                y += bias
+            return y.reshape(*lead, n)
+        if dp4a_wanted(self.g, x2, m):
+            y = dq_dp4a(codes, scales, x2)
             if bias is not None:
                 y += bias
             return y.reshape(*lead, n)

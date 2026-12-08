@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PASCAL_GGUF_EXPERT_DP4A: the int8-activation expert GEMM for Q4_K / Q5_K (sm_61 only)."""
+"""PASCAL_GGUF_EXPERT_DP4A: the int8-activation expert GEMM for the K-quants (sm_61 only)."""
 
 import pytest
 import torch
@@ -79,11 +79,11 @@ def _error(got, want):
     return ((got - want).abs().max() / want.abs().max()).item()
 
 
-@pytest.mark.parametrize("qtype", ["Q4_K", "Q5_K"])
+@pytest.mark.parametrize("qtype", ["Q4_K", "Q5_K", "Q6_K"])
 @pytest.mark.parametrize("nrows,k,fused", [(64, 512, True), (96, 256, False)])
 def test_matches_reference_on_rounded_activations(monkeypatch, qtype, nrows, k, fused):
     raw, stride, off_b, weights = _experts(qtype, nrows, k, fused)
-    tokens = 80
+    tokens = 300  # above every format's minimum call size
     torch.manual_seed(1)
     # group magnitudes spread over two decades: a shared scale would fail
     x = torch.randn(tokens, k) * torch.logspace(-1, 1, k // 32).repeat_interleave(32)
@@ -107,14 +107,13 @@ def test_matches_reference_on_rounded_activations(monkeypatch, qtype, nrows, k, 
     assert _error(off, exact) < 2e-6
 
 
-@pytest.mark.parametrize("qtype,tokens", [("Q4_K", 32), ("Q6_K", 80)])
-def test_small_calls_and_other_formats_stay_fp32(monkeypatch, qtype, tokens):
-    nrows, k = 64, 512
-    raw, stride, off_b, weights = _experts(qtype, nrows, k, False)
+def test_small_calls_stay_fp32(monkeypatch):
+    nrows, k, tokens = 64, 512, 32
+    raw, stride, off_b, weights = _experts("Q4_K", nrows, k, False)
     x = torch.randn(tokens, k, device="cuda")
     idx, start = _dispatch([tokens] * EXPERTS, tokens)
     order = list(range(EXPERTS))
     exact = _reference(x.double(), weights, idx, start, order, False)
     monkeypatch.setenv("PASCAL_GGUF_EXPERT_DP4A", "1")
-    got = _run(qtype, raw, stride, off_b, x, nrows, idx, start, False, None)
+    got = _run("Q4_K", raw, stride, off_b, x, nrows, idx, start, False, None)
     assert _error(got, exact) < 2e-6

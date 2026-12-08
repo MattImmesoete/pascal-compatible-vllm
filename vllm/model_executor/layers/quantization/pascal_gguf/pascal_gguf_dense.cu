@@ -20,6 +20,13 @@
 // dq_dequant_kernel: fp16 copy of rows of W, bit-identical to the loader's fp32
 // decode + one rounding to fp16 (quants.dequantize), so large-M calls can use
 // F.linear with exactly the weight the unquantized path used.
+//
+// dq_dp4a_kernel (prefill, opt-in PASCAL_GGUF_DENSE_DP4A=1, sm_61, G = 32):
+// activations are rounded per group of 32 to int8, q = round(x / s) with
+// s = max|x| / 127 (llama.cpp's Q8_1), and the products with the weight codes
+// run on DP4A: y = sum over groups of (s_x * s_w) * dp4a(q, code). Activations
+// are NOT exact, so outputs differ from the paths above by that rounding. Each
+// output is one chain over K in order (independent of the other tokens).
 #include <torch/extension.h>
 #include <cuda_fp16.h>
 #include <c10/cuda/CUDAStream.h>
@@ -216,6 +223,189 @@ __global__ void dq_embed_kernel(const int8_t* __restrict__ codes,
   }
 }
 
+__device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+  return __dp4a(a, b, c);
+#else  // same result; the host only launches this on sm_61
+  #pragma unroll
+  for (int i = 0; i < 32; i += 8)
+    c += (int)(int8_t)(a >> i) * (int)(int8_t)(b >> i);
+  return c;
+#endif
+}
+
+// one item = 32 consecutive activations of one token -> 8 int8 words + scale
+__global__ void dq_quantize_x_kernel(const __half* __restrict__ x,
+                                     uint4* __restrict__ xq,
+                                     float* __restrict__ xs, long long n) {
+  for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += (long long)gridDim.x * blockDim.x) {
+    const uint4* p = reinterpret_cast<const uint4*>(x + i * 32);
+    float v[32];
+#pragma unroll
+    for (int k = 0; k < 4; k++) unpack8_h(p[k], v + 8 * k);
+    float amax = 0.f, bad = 0.f;
+#pragma unroll
+    for (int k = 0; k < 32; k++) {
+      amax = fmaxf(amax, fabsf(v[k]));
+      bad = fmaf(v[k], 0.f, bad);  // NaN if any value is Inf or NaN
+    }
+    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+    uint32_t w[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      uint32_t word = 0;
+#pragma unroll
+      for (int b = 0; b < 4; b++)
+        word |= (uint32_t)(__float2int_rn(v[4 * k + b] * inv) & 0xFF)
+                << (8 * b);
+      w[k] = word;
+    }
+    xq[2 * i] = make_uint4(w[0], w[1], w[2], w[3]);
+    xq[2 * i + 1] = make_uint4(w[4], w[5], w[6], w[7]);
+    xs[i] = amax / 127.f + bad;  // a non-finite group gives non-finite outputs
+  }
+}
+
+// Tile of the DP4A GEMM (sweep on a P40): BM tokens x BN rows, KG groups of 32
+// per shared-memory stage, TM x TN outputs per thread.
+constexpr int DP_BM = 32, DP_BN = 128, DP_KG = 2, DP_TM = 4, DP_TN = 8;
+// An int32 sum |s| <= 32 * 127 * 127 < 2^22 seeded with the bits of 1.5 * 2^23
+// is that float plus s, exactly (no int-to-float conversion per output).
+constexpr int DP_SBIAS = 0x4B400000;
+constexpr float DP_SBIAS_F = 12582912.f;
+
+__global__ void __launch_bounds__((DP_BM / DP_TM) * (DP_BN / DP_TN))
+    dq_dp4a_kernel(const int8_t* __restrict__ codes,
+                   const __half* __restrict__ scales,
+                   const uint4* __restrict__ xq, const float* __restrict__ xs,
+                   __half* __restrict__ y, int M, int N, int ng) {
+  constexpr int BM = DP_BM, BN = DP_BN, KG = DP_KG, TM = DP_TM, TN = DP_TN;
+  constexpr int NTM = BM / TM, NT = NTM * (BN / TN);
+  // [group][word][row]: a thread reads 4 neighbouring rows per 128-bit load and
+  // neighbouring lanes read neighbouring banks
+  __shared__ __align__(16) uint32_t Ws[KG][8][BN];
+  __shared__ __align__(16) uint32_t Xs[KG][8][BM];
+  __shared__ float Wd[KG][BN];
+  __shared__ float Xd[KG][BM];
+  const int tid = threadIdx.x;
+  const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+  const int tm = tid % NTM, tn = tid / NTM;
+  float acc[TM][TN];
+#pragma unroll
+  for (int i = 0; i < TM; i++)
+#pragma unroll
+    for (int j = 0; j < TN; j++) acc[i][j] = 0.f;
+
+  // The next stage's items are loaded into registers before the current
+  // stage's arithmetic, so the loads overlap it. Past-the-end items are zero.
+  constexpr int WI = (KG * BN + NT - 1) / NT, XI = (KG * BM + NT - 1) / NT;
+  uint4 wr[WI][2], xr[XI][2];
+  float ws[WI], xsr[XI];
+  auto fetch = [&](int g0) {
+#pragma unroll
+    for (int u = 0; u < WI; u++) {
+      const int it = tid + u * NT, r = it % BN, k = it / BN;
+      wr[u][0] = wr[u][1] = make_uint4(0, 0, 0, 0);
+      ws[u] = 0.f;
+      if (it < KG * BN && g0 + k < ng && n0 + r < N) {
+        const long long at = (long long)(n0 + r) * ng + g0 + k;
+        const uint4* p = reinterpret_cast<const uint4*>(codes + at * 32);
+        wr[u][0] = __ldg(p);
+        wr[u][1] = __ldg(p + 1);
+        ws[u] = __half2float(scales[at]);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < XI; u++) {
+      const int it = tid + u * NT, r = it % BM, k = it / BM;
+      xr[u][0] = xr[u][1] = make_uint4(0, 0, 0, 0);
+      xsr[u] = 0.f;
+      if (it < KG * BM && g0 + k < ng && m0 + r < M) {
+        const long long at = (long long)(m0 + r) * ng + g0 + k;
+        xr[u][0] = __ldg(xq + 2 * at);
+        xr[u][1] = __ldg(xq + 2 * at + 1);
+        xsr[u] = xs[at];
+      }
+    }
+  };
+  auto put = [](uint32_t* dst, int stride, const uint4* v) {
+    dst[0] = v[0].x;
+    dst[stride] = v[0].y;
+    dst[2 * stride] = v[0].z;
+    dst[3 * stride] = v[0].w;
+    dst[4 * stride] = v[1].x;
+    dst[5 * stride] = v[1].y;
+    dst[6 * stride] = v[1].z;
+    dst[7 * stride] = v[1].w;
+  };
+  fetch(0);
+  for (int g0 = 0; g0 < ng; g0 += KG) {
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < WI; u++) {
+      const int it = tid + u * NT, r = it % BN, k = it / BN;
+      if (it >= KG * BN) continue;
+      put(&Ws[k][0][r], BN, wr[u]);
+      Wd[k][r] = ws[u];
+    }
+#pragma unroll
+    for (int u = 0; u < XI; u++) {
+      const int it = tid + u * NT, r = it % BM, k = it / BM;
+      if (it >= KG * BM) continue;
+      put(&Xs[k][0][r], BM, xr[u]);
+      Xd[k][r] = xsr[u];
+    }
+    __syncthreads();
+    if (g0 + KG < ng) fetch(g0 + KG);
+#pragma unroll
+    for (int k = 0; k < KG; k++) {
+      int s[TM][TN];
+#pragma unroll
+      for (int i = 0; i < TM; i++)
+#pragma unroll
+        for (int j = 0; j < TN; j++) s[i][j] = DP_SBIAS;
+#pragma unroll
+      for (int w = 0; w < 8; w++) {
+        int a[TM], b[TN];
+#pragma unroll
+        for (int i = 0; i < TM; i += 4)
+          *reinterpret_cast<int4*>(a + i) =
+              *reinterpret_cast<const int4*>(&Xs[k][w][tm * TM + i]);
+#pragma unroll
+        for (int j = 0; j < TN; j += 4)
+          *reinterpret_cast<int4*>(b + j) =
+              *reinterpret_cast<const int4*>(&Ws[k][w][tn * TN + j]);
+#pragma unroll
+        for (int i = 0; i < TM; i++)
+#pragma unroll
+          for (int j = 0; j < TN; j++) s[i][j] = dp4a_s8(a[i], b[j], s[i][j]);
+      }
+      float xd[TM], wd[TN];
+#pragma unroll
+      for (int i = 0; i < TM; i++) xd[i] = Xd[k][tm * TM + i];
+#pragma unroll
+      for (int j = 0; j < TN; j++) wd[j] = Wd[k][tn * TN + j];
+#pragma unroll
+      for (int i = 0; i < TM; i++)
+#pragma unroll
+        for (int j = 0; j < TN; j++)
+          acc[i][j] = fmaf(__int_as_float(s[i][j]) - DP_SBIAS_F, xd[i] * wd[j],
+                           acc[i][j]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < TM; i++) {
+    const int m = m0 + tm * TM + i;
+    if (m >= M) continue;
+#pragma unroll
+    for (int j = 0; j < TN; j++) {
+      const int n = n0 + tn * TN + j;
+      if (n < N) y[(long long)m * N + n] = __float2half_rn(acc[i][j]);
+    }
+  }
+}
+
 void check_w(const at::Tensor& codes, const at::Tensor& scales, int64_t g) {
   TORCH_CHECK(codes.is_cuda() && codes.scalar_type() == at::kChar &&
                   codes.dim() == 2 && codes.is_contiguous(),
@@ -342,8 +532,46 @@ void dq_embed(const at::Tensor& codes, const at::Tensor& scales, int64_t g,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// y[M, N] (fp16, contiguous) = round_q8(x[M, K]) . (codes * scales)^T with
+// DP4A (see dq_dp4a_kernel); x: fp16, contiguous, 16-byte aligned; G = 32 only
+void dq_dp4a(const at::Tensor& codes, const at::Tensor& scales,
+             const at::Tensor& x, at::Tensor& y) {
+  check_w(codes, scales, 32);
+  const int64_t n = codes.size(0), k = codes.size(1);
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kHalf && x.dim() == 2 &&
+                  x.size(1) == k && x.is_contiguous(),
+              "x: fp16 [M, K] contiguous CUDA");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(codes.data_ptr()) % 16 == 0,
+              "x and codes must be 16-byte aligned");
+  const int64_t m = x.size(0);
+  TORCH_CHECK(y.is_cuda() && y.scalar_type() == at::kHalf && y.dim() == 2 &&
+                  y.size(0) == m && y.size(1) == n && y.is_contiguous(),
+              "y: fp16 [M, N] contiguous");
+  if (m == 0 || n == 0) return;
+  const at::cuda::CUDAGuard guard(codes.device());
+  auto st = at::cuda::getCurrentCUDAStream();
+  const int64_t ng = k / 32;
+  auto xq = at::empty({m, ng * 8}, x.options().dtype(at::kInt));
+  auto xs = at::empty({m, ng}, x.options().dtype(at::kFloat));
+  uint4* q = reinterpret_cast<uint4*>(xq.data_ptr());
+  dq_quantize_x_kernel<<<(unsigned)((m * ng + 127) / 128), 128, 0, st>>>(
+      reinterpret_cast<const __half*>(x.data_ptr()), q, xs.data_ptr<float>(),
+      m * ng);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  const dim3 grid((unsigned)((m + DP_BM - 1) / DP_BM),
+                  (unsigned)((n + DP_BN - 1) / DP_BN));
+  dq_dp4a_kernel<<<grid, (DP_BM / DP_TM) * (DP_BN / DP_TN), 0, st>>>(
+      codes.data_ptr<int8_t>(),
+      reinterpret_cast<const __half*>(scales.data_ptr()), q,
+      xs.data_ptr<float>(), reinterpret_cast<__half*>(y.data_ptr()), (int)m,
+      (int)n, (int)ng);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dq_small", &dq_small);
   m.def("dq_dequant", &dq_dequant);
   m.def("dq_embed", &dq_embed);
+  m.def("dq_dp4a", &dq_dp4a);
 }

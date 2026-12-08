@@ -1515,7 +1515,8 @@ __global__ void __launch_bounds__(256)
   for (long long i = b0 + threadIdx.x; i < b1; i += blockDim.x) dst[i] = src[i];
 }
 
-// ---- DP4A expert GEMM for Q4_K / Q5_K (opt-in PASCAL_GGUF_EXPERT_DP4A=1)
+// ---- DP4A expert GEMM for Q4_K / Q5_K / Q6_K (opt-in
+// PASCAL_GGUF_EXPERT_DP4A=1)
 //
 // Activations are rounded per group of 32 to int8, q = round(x / s) with
 // s = max|x| / 127 (llama.cpp's Q8_1), stored as 8 words plus {s, s * sum(q)}.
@@ -1575,7 +1576,7 @@ __global__ void __launch_bounds__(128)
                        const int* __restrict__ tok_idx,
                        const int* __restrict__ tok_start, float* __restrict__ y,
                        const int* __restrict__ slots) {
-  static_assert(QT == 9 || QT == 10, "Q4_K and Q5_K");
+  static_assert(QT >= 9 && QT <= 11, "K-quant formats only");
   constexpr int BM = DP_BM, KG = DP_KG, BN = DP_BN;
   constexpr int TN = BN / 16, TM = BM / 8, NW = FUSED ? 2 : 1;
   constexpr int QB = qt_bytes(QT), CODES = QT == 10 ? 48 : 16;
@@ -1585,6 +1586,9 @@ __global__ void __launch_bounds__(128)
   __shared__ __align__(16) float2 Wd[KG][NW][BN];       // {d * sc, dmin * m}
   __shared__ __align__(16) uint32_t Xs[KG][BM][8];
   __shared__ float2 Xd[KG][BM];  // {s, s * sum(q)}
+  // Q6_K: the current 210-byte block of each row, as 16-bit units
+  __shared__ __align__(16)
+      uint16_t Rh[QT == 11 ? NW : 1][QT == 11 ? BN : 1][QT == 11 ? 105 : 1];
   const int tid = threadIdx.x;
   const int e = blockIdx.y;
   const int t0 = tok_start[e], t1 = tok_start[e + 1];
@@ -1607,43 +1611,94 @@ __global__ void __launch_bounds__(128)
       __syncthreads();
       // weights: one item = (group pair, row, w); the pair shares 32 code
       // bytes (low / high nibbles)
-      for (int i = tid; i < (KG / 2) * BN * NW; i += 128) {
-        const int w = i % NW, r = (i / NW) % BN, p = i / (NW * BN);
-        const int g = g0 + 2 * p, sb = g & 7;
-        const int row = min(row0 + r, nrows - 1);
-        const uint8_t* b = base + (w ? off_b : off_a) +
-                           (long long)row * row_len + (long long)(g >> 3) * QB;
-        const uint4 h = *reinterpret_cast<const uint4*>(b);
-        const uint32_t s[3] = {h.y, h.z, h.w};
-        const float d = h2f_bits(h.x & 0xFFFFu), dmin = h2f_bits(h.x >> 16);
-#pragma unroll
-        for (int u = 0; u < 2; u++) {  // ggml get_scale_min_k4
-          const int j = sb + u;
-          int sc, mi;
-          if (j < 4) {
-            sc = (int)(byte_of(s, j) & 63);
-            mi = (int)(byte_of(s, j + 4) & 63);
-          } else {
-            sc = (int)((byte_of(s, j + 4) & 0xF) |
-                       ((byte_of(s, j - 4) >> 6) << 4));
-            mi = (int)((byte_of(s, j + 4) >> 4) | ((byte_of(s, j) >> 6) << 4));
+      if constexpr (QT == 11) {
+        // Q6_K: value = d * sc[16 values] * (code - 32); code - 32 is a signed
+        // byte, so there is no offset term. Blocks are 2-byte aligned and are
+        // copied to shared memory by consecutive lanes (coalesced; per-row
+        // loads waste 7/8 of every sector). The step is half a block (4
+        // groups): groups tt and tt + 2 share 32 low-nibble bytes, all four
+        // share 32 bytes of high bits. One unpack item = (row, w, tt).
+        static_assert(KG == 4, "a Q6_K step is half a block");
+        const int half = (g0 >> 2) & 1;
+        if (half == 0) {
+          for (int i = tid; i < NW * BN * 105; i += 128) {
+            const int h = i % 105, r = (i / 105) % BN, w = i / (105 * BN);
+            const int row = min(row0 + r, nrows - 1);
+            Rh[w][r][h] = reinterpret_cast<const uint16_t*>(
+                base + (w ? off_b : off_a) + (long long)row * row_len +
+                (long long)(g0 >> 3) * QB)[h];
           }
-          Wd[2 * p + u][w][r] = make_float2(d * (float)sc, dmin * (float)mi);
+          __syncthreads();
         }
-        uint32_t c[8];
-        ld32b_a16(b + CODES + (sb >> 1) * 32, c);
-        uint32_t hi[8];
-        if (QT == 10) ld32b_a16(b + 16, hi);  // the 5th bit of every code
+        for (int i = tid; i < 2 * BN * NW; i += 128) {
+          const int w = i % NW, r = (i / NW) % BN, tt = i / (NW * BN);
+          const uint16_t* b = &Rh[w][r][0];
+          const float d = h2f_bits(b[104]);
+          const uint16_t* ql = b + (64 * half + tt * 32) / 2;
+          const uint16_t* qh = b + (128 + 32 * half) / 2;
+          uint32_t lo[8], hi[8];
 #pragma unroll
-        for (int v = 0; v < 8; v++) {
-          uint32_t lo_w = c[v] & 0x0F0F0F0Fu;
-          uint32_t hi_w = (c[v] >> 4) & 0x0F0F0F0Fu;
-          if (QT == 10) {
-            lo_w |= ((hi[v] >> sb) & 0x01010101u) << 4;
-            hi_w |= ((hi[v] >> (sb + 1)) & 0x01010101u) << 4;
+          for (int v = 0; v < 8; v++) {
+            lo[v] = (uint32_t)ql[2 * v] | ((uint32_t)ql[2 * v + 1] << 16);
+            hi[v] = (uint32_t)qh[2 * v] | ((uint32_t)qh[2 * v + 1] << 16);
           }
-          Ws[2 * p][w][v][r] = lo_w;
-          Ws[2 * p + 1][w][v][r] = hi_w;
+#pragma unroll
+          for (int u = 0; u < 2; u++) {
+            const int k = tt + 2 * u;  // group of the step
+            const uint16_t sc = b[(192 + 8 * half + 2 * k) / 2];  // two int8
+            Wd[k][w][r] = make_float2(d * (float)(int8_t)(sc & 0xFFu),
+                                      d * (float)(int8_t)(sc >> 8));
+#pragma unroll
+            for (int v = 0; v < 8; v++) {
+              const uint32_t code = ((lo[v] >> (4 * u)) & 0x0F0F0F0Fu) |
+                                    (((hi[v] >> (2 * k)) & 0x03030303u) << 4);
+              // per byte code - 32: flip bit 5, then sign-extend from it
+              const uint32_t c = code ^ 0x20202020u, m = c & 0x20202020u;
+              Ws[k][w][v][r] = c | (m << 1) | (m << 2);
+            }
+          }
+        }
+      } else {
+        for (int i = tid; i < (KG / 2) * BN * NW; i += 128) {
+          const int w = i % NW, r = (i / NW) % BN, p = i / (NW * BN);
+          const int g = g0 + 2 * p, sb = g & 7;
+          const int row = min(row0 + r, nrows - 1);
+          const uint8_t* b = base + (w ? off_b : off_a) +
+                             (long long)row * row_len +
+                             (long long)(g >> 3) * QB;
+          const uint4 h = *reinterpret_cast<const uint4*>(b);
+          const uint32_t s[3] = {h.y, h.z, h.w};
+          const float d = h2f_bits(h.x & 0xFFFFu), dmin = h2f_bits(h.x >> 16);
+#pragma unroll
+          for (int u = 0; u < 2; u++) {  // ggml get_scale_min_k4
+            const int j = sb + u;
+            int sc, mi;
+            if (j < 4) {
+              sc = (int)(byte_of(s, j) & 63);
+              mi = (int)(byte_of(s, j + 4) & 63);
+            } else {
+              sc = (int)((byte_of(s, j + 4) & 0xF) |
+                         ((byte_of(s, j - 4) >> 6) << 4));
+              mi =
+                  (int)((byte_of(s, j + 4) >> 4) | ((byte_of(s, j) >> 6) << 4));
+            }
+            Wd[2 * p + u][w][r] = make_float2(d * (float)sc, dmin * (float)mi);
+          }
+          uint32_t c[8];
+          ld32b_a16(b + CODES + (sb >> 1) * 32, c);
+          uint32_t hi[8];
+          if (QT == 10) ld32b_a16(b + 16, hi);  // the 5th bit of every code
+#pragma unroll
+          for (int v = 0; v < 8; v++) {
+            uint32_t lo_w = c[v] & 0x0F0F0F0Fu;
+            uint32_t hi_w = (c[v] >> 4) & 0x0F0F0F0Fu;
+            if (QT == 10) {
+              lo_w |= ((hi[v] >> sb) & 0x01010101u) << 4;
+              hi_w |= ((hi[v] >> (sb + 1)) & 0x01010101u) << 4;
+            }
+            Ws[2 * p][w][v][r] = lo_w;
+            Ws[2 * p + 1][w][v][r] = hi_w;
+          }
         }
       }
       // activations: one item = (step group, token)
@@ -1684,12 +1739,21 @@ __global__ void __launch_bounds__(128)
               s = __dp4a((int)c[1], (int)xa[t].y, s);
               s = __dp4a((int)c[2], (int)xa[t].z, s);
               s = __dp4a((int)c[3], (int)xa[t].w, s);
-              s = __dp4a((int)c[4], (int)xb[t].x, s);
-              s = __dp4a((int)c[5], (int)xb[t].y, s);
-              s = __dp4a((int)c[6], (int)xb[t].z, s);
-              s = __dp4a((int)c[7], (int)xb[t].w, s);
-              acc[t][r][w] = fmaf((float)s, wd.x * xd[t].x,
-                                  fmaf(-wd.y, xd[t].y, acc[t][r][w]));
+              if constexpr (QT == 11) {
+                int s1 = __dp4a((int)c[4], (int)xb[t].x, 0);
+                s1 = __dp4a((int)c[5], (int)xb[t].y, s1);
+                s1 = __dp4a((int)c[6], (int)xb[t].z, s1);
+                s1 = __dp4a((int)c[7], (int)xb[t].w, s1);
+                acc[t][r][w] = fmaf(fmaf((float)s, wd.x, (float)s1 * wd.y),
+                                    xd[t].x, acc[t][r][w]);
+              } else {
+                s = __dp4a((int)c[4], (int)xb[t].x, s);
+                s = __dp4a((int)c[5], (int)xb[t].y, s);
+                s = __dp4a((int)c[6], (int)xb[t].z, s);
+                s = __dp4a((int)c[7], (int)xb[t].w, s);
+                acc[t][r][w] = fmaf((float)s, wd.x * xd[t].x,
+                                    fmaf(-wd.y, xd[t].y, acc[t][r][w]));
+              }
             }
           }
         }
@@ -1976,9 +2040,14 @@ static bool smem_qt_enabled(int64_t qtype) {
 
 // PASCAL_GGUF_EXPERT_GEMM=1: tiled (prefill) K-quant expert calls use the
 // register-tiled GEMM (not bit-identical to the mmvq kernels; see the kernel).
-// DP4A applies to Q4_K / Q5_K calls of at least this many tokens on sm_61:
-// below it the gain is small and decode keeps its exact fp32 activations.
+// DP4A applies to calls of at least this many tokens on sm_61.
+// PROVISIONAL, not tuned: the cut-off was chosen by judgement (below ~8 tokens
+// there is nothing to gain). In the fully resident setup the engine only
+// reaches this entry point from expert_store.DEVICE_TILED_T (256) tokens, which
+// is the effective threshold there. To be set from measurements.
 constexpr int64_t DP4A_MIN_TOKENS = 64;
+// Q6_K (more weight bytes, two scales per group) only breaks even below this.
+constexpr int64_t DP4A_MIN_TOKENS_Q6K = 256;
 
 static bool expert_dp4a_enabled() {
   const char* v = std::getenv("PASCAL_GGUF_EXPERT_DP4A");
@@ -1993,12 +2062,15 @@ static bool try_expert_dp4a(const at::Tensor& raw, int64_t qtype,
                             const at::Tensor& tok_start, at::Tensor& y,
                             const int* slots, int64_t rb) {
   const int64_t k = x.size(1), tokens = x.size(0);
-  if (!expert_dp4a_enabled() || (qtype != 9 && qtype != 10) ||
-      tokens < DP4A_MIN_TOKENS || k % 256 != 0)
+  if (!expert_dp4a_enabled() || qtype < 9 || qtype > 11 ||
+      tokens < (qtype == 11 ? DP4A_MIN_TOKENS_Q6K : DP4A_MIN_TOKENS) ||
+      k % 256 != 0)
     return false;
   const uintptr_t base = reinterpret_cast<uintptr_t>(raw.data_ptr());
-  if ((base + off_a) % 16 || (fused && off_b % 16) || expert_stride % 16 ||
-      rb % 16)
+  // Q4_K / Q5_K blocks are read with 16-byte loads, Q6_K blocks at 2 bytes
+  const int64_t al = qtype == 11 ? 2 : 16;
+  if ((base + off_a) % al || (fused && off_b % al) || expert_stride % al ||
+      rb % al)
     return false;
   int major = 0, minor = 0;
   cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
@@ -2026,19 +2098,20 @@ static bool try_expert_dp4a(const at::Tensor& raw, int64_t qtype,
       reinterpret_cast<const float2*>(sc.data_ptr<float>()), (int)groups, \
       (int)nrows, tok_idx.data_ptr<int>(), tok_start.data_ptr<int>(),     \
       y.data_ptr<float>(), slots)
-  if (qtype == 9) {
-    if (fused) {
-      RUN_DP(9, true);
-    } else {
-      RUN_DP(9, false);
-    }
-  } else {
-    if (fused) {
-      RUN_DP(10, true);
-    } else {
-      RUN_DP(10, false);
-    }
+#define PICK_DP(QT)    \
+  if (fused) {         \
+    RUN_DP(QT, true);  \
+  } else {             \
+    RUN_DP(QT, false); \
   }
+  if (qtype == 9) {
+    PICK_DP(9)
+  } else if (qtype == 10) {
+    PICK_DP(10)
+  } else {
+    PICK_DP(11)
+  }
+#undef PICK_DP
 #undef RUN_DP
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return true;
