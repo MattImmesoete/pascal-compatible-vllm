@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="s" viewBox="0 0 760 450" width="760" height="450" role="img" aria-label="Total decode throughput vs concurrent requests">
+<style>
+.s{--surface:#ffffff;--t1:#191919;--t2:#666666;--grid:#e6e6e6;--axis:#bdbdbd;
+--a:#257de0;--b:#f47230}
+@media (prefers-color-scheme: dark){.s{--surface:#191919;--t1:#efefef;--t2:#9c9c9c;
+--grid:#2e2e2e;--axis:#555555;--a:#338ced;--b:#e76624}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,
+sans-serif;fill:var(--t1)}
+.t{font-size:17px;font-weight:600}.st{font-size:12.5px;fill:var(--t2)}
+.ax{font-size:12px;fill:var(--t2)}.v{font-size:12px;font-weight:600}
+.lg{font-size:13px}.g{stroke:var(--grid);stroke-width:1}
+.bl{stroke:var(--axis);stroke-width:1}
+.la{stroke:var(--a);stroke-width:2;fill:none}
+.lb{stroke:var(--b);stroke-width:2;fill:none}
+.ma{fill:var(--a);stroke:var(--surface);stroke-width:2}
+.mb{fill:var(--b);stroke:var(--surface);stroke-width:2}
+.fa{fill:var(--a)}.fb{fill:var(--b)}.bg{fill:var(--surface)}
+</style>
+<rect class="bg" width="760" height="450" rx="8"/>
+<text class="t" x="20" y="32">Total decode throughput vs concurrent requests</text>
+<text class="st" x="20" y="54">2x Tesla P40 (250 W), pipeline parallel 2, Qwen4-35B-A3B UD-Q4_K_XL</text>
+<text class="st" x="20" y="71">FP16 KV; vLLM FP32, llama.cpp int8 math; 32 slots.</text>
+<text class="st" x="20" y="88">Total output tokens/s: every request&#x27;s output tokens / run time, including time to first token.</text>
+<line class="bl" x1="70" x2="610" y1="372.0" y2="372.0"/>
+<text class="ax" x="62" y="376.0" text-anchor="end">0</text>
+<line class="g" x1="70" x2="610" y1="323.0" y2="323.0"/>
+<text class="ax" x="62" y="327.0" text-anchor="end">50</text>
+<line class="g" x1="70" x2="610" y1="274.0" y2="274.0"/>
+<text class="ax" x="62" y="278.0" text-anchor="end">100</text>
+<line class="g" x1="70" x2="610" y1="225.0" y2="225.0"/>
+<text class="ax" x="62" y="229.0" text-anchor="end">150</text>
+<line class="g" x1="70" x2="610" y1="176.0" y2="176.0"/>
+<text class="ax" x="62" y="180.0" text-anchor="end">200</text>
+<line class="g" x1="70" x2="610" y1="127.0" y2="127.0"/>
+<text class="ax" x="62" y="131.0" text-anchor="end">250</text>
+<text class="ax" x="20" y="113">total output tok/s</text>
+<text class="ax" x="90.0" y="392" text-anchor="middle">1</text>
+<text class="ax" x="190.0" y="392" text-anchor="middle">2</text>
+<text class="ax" x="290.0" y="392" text-anchor="middle">4</text>
+<text class="ax" x="390.0" y="392" text-anchor="middle">8</text>
+<text class="ax" x="490.0" y="392" text-anchor="middle">16</text>
+<text class="ax" x="590.0" y="392" text-anchor="middle">32</text>
+<text class="ax" x="340.0" y="414" text-anchor="middle">concurrent requests (256 in, 256 out; 1 request: 512 out)</text>
+<path class="la" d="M90.0,336.6 L190.0,313.8 L290.0,274.7 L390.0,242.2 L490.0,221.5 L590.0,191.1"><title>vLLM</title></path>
+<circle class="ma" cx="90.0" cy="336.6" r="4.5"><title>vLLM, 1 concurrent: 36.1 tok/s</title></circle>
+<circle class="ma" cx="190.0" cy="313.8" r="4.5"><title>vLLM, 2 concurrent: 59.4 tok/s</title></circle>
+<circle class="ma" cx="290.0" cy="274.7" r="4.5"><title>vLLM, 4 concurrent: 99.3 tok/s</title></circle>
+<circle class="ma" cx="390.0" cy="242.2" r="4.5"><title>vLLM, 8 concurrent: 132.4 tok/s</title></circle>
+<circle class="ma" cx="490.0" cy="221.5" r="4.5"><title>vLLM, 16 concurrent: 153.6 tok/s</title></circle>
+<circle class="ma" cx="590.0" cy="191.1" r="4.5"><title>vLLM, 32 concurrent: 184.6 tok/s</title></circle>
+<path class="lb" d="M90.0,330.3 L190.0,308.3 L290.0,283.1 L390.0,268.6 L490.0,246.0 L590.0,226.7"><title>llama.cpp</title></path>
+<circle class="mb" cx="90.0" cy="330.3" r="4.5"><title>llama.cpp, 1 concurrent: 42.5 tok/s</title></circle>
+<circle class="mb" cx="190.0" cy="308.3" r="4.5"><title>llama.cpp, 2 concurrent: 65.0 tok/s</title></circle>
+<circle class="mb" cx="290.0" cy="283.1" r="4.5"><title>llama.cpp, 4 concurrent: 90.7 tok/s</title></circle>
+<circle class="mb" cx="390.0" cy="268.6" r="4.5"><title>llama.cpp, 8 concurrent: 105.5 tok/s</title></circle>
+<circle class="mb" cx="490.0" cy="246.0" r="4.5"><title>llama.cpp, 16 concurrent: 128.5 tok/s</title></circle>
+<circle class="mb" cx="590.0" cy="226.7" r="4.5"><title>llama.cpp, 32 concurrent: 148.3 tok/s</title></circle>
+<text class="v" x="90.0" y="356.6" text-anchor="middle">36</text>
+<text class="v" x="590.0" y="180.1" text-anchor="middle">185</text>
+<text class="v" x="90.0" y="319.3" text-anchor="middle">43</text>
+<text class="v" x="590.0" y="246.7" text-anchor="middle">148</text>
+<line class="la" x1="602.0" x2="620.0" y1="191.1" y2="191.1"/>
+<text class="lg" x="626.0" y="195.6">vLLM</text>
+<line class="lb" x1="602.0" x2="620.0" y1="226.7" y2="226.7"/>
+<text class="lg" x="626.0" y="231.2">llama.cpp</text>
+<text class="st" x="20" y="438">Higher is better. vllm bench serve, random prompts, ignore_eos, temperature 0. MTP off.</text>
+</svg>

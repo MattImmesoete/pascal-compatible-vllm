@@ -9,12 +9,14 @@
 
 Serve current mixture-of-experts models locally on Tesla P40s (private data, no rate limits, hardware you own) with
 vLLM's continuous batching, OpenAI-compatible server, reasoning and tool-call parsers. On two used Tesla P40s (about
-$570; two used RTX 3090s with the same 48 GB cost about $3,300), **Qwen4-35B-A3B** (Unsloth `UD-Q4_K_XL` GGUF) decodes
-**179 tokens/s** across 32 concurrent requests and **8-25 % more tokens/s than llama.cpp from 4 concurrent requests
-up**, with both engines given the same memory reservations. llama.cpp is still faster for one or two requests and for
-single-request prefill. That makes a pair of P40s a practical local host for concurrent workloads: agent teams, agent
-loops and graphs, and multi-user inference. Known limits: two validated model architectures, source build only; image
-input (Qwen4) and prefix caching are experimental, and the figures here are text-only with prefix caching off.
+$570; two used RTX 3090s with the same 48 GB cost about $3,300), **Qwen4-35B-A3B** (Unsloth `UD-Q4_K_XL` GGUF) with
+this fork's int8 KV cache and int8 (DP4A) kernels decodes **272 tokens/s** across 64 concurrent requests, **19-92 %
+more than llama.cpp from 4 concurrent requests up**, processes prompts at **1.4-2x** llama.cpp's speed, and holds
+about **1.1 million tokens** of KV cache. llama.cpp is still faster for a single request. Those int8 settings are
+opt-in; with the defaults the lead is 9-26 %. That makes a pair of P40s a practical local host for concurrent
+workloads: agent teams, agent loops and graphs, and multi-user inference. Known limits: two validated model
+architectures, source build only; the int8 paths, image input and prefix caching are experimental, and the figures
+here are text-only with prefix caching off.
 
 ![Total decode throughput vs concurrent requests, vLLM vs llama.cpp on two Tesla P40s](docs/assets/pascal/pascal_qwen4_decode.svg)
 
@@ -29,6 +31,7 @@ versions, the price source, where llama.cpp is the better choice):
 | Qwen4-35B-A3B `UD-Q4_K_XL`, two Tesla P40, `-pp 2` | **Tested**: benchmarks, log-probabilities against a llama.cpp reference, chat, reasoning and tool calls through `vllm serve` |
 | Image input (Qwen4, Unsloth `mmproj` GGUF) | Experimental: works with `vllm serve` on two P40s ([how](docs/features/pascal_gguf_qwen4.md#image-input)); video not tested |
 | Prefix caching (Qwen4, opt-in) | Experimental: cached results match uncached ones, but preemption thrashes when the KV cache runs out ([details](docs/features/pascal_gguf_qwen4.md#prefix-caching)) |
+| int8 KV cache and int8 DP4A kernels (Qwen4, opt-in) | Experimental: benchmarked; all of them together are just outside one accuracy bar ([details](docs/features/pascal_performance.md#accuracy)) |
 | MTP speculative decoding (Qwen4) | Experimental: works with `vllm serve`; faster at one to eight concurrent requests in the benchmark (more not measured) |
 | One Tesla P40 (Qwen4, part of the experts in host RAM) | Experimental: runs and passes the correctness check; performance figures to follow |
 | ERNIE 5.5 Flash (`IQ3_XXS` GGUF) | Experimental: validated on two P40s plus an RTX 3090 only |

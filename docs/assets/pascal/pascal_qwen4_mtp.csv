@@ -1,0 +1,6 @@
+chart,metric,x,vllm,llama_cpp,unit
+mtp,total output tokens/s (including time to first token),1,52.9,56.6,tok/s
+mtp,total output tokens/s (including time to first token),2,73.4,73.0,tok/s
+mtp,total output tokens/s (including time to first token),4,114.7,88.7,tok/s
+mtp,total output tokens/s (including time to first token),8,140.8,110.5,tok/s
+mtp,decode speed per request (1000 / time per output token),1,56.1,59.6,tok/s

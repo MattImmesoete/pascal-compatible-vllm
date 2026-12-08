@@ -18,21 +18,21 @@ sans-serif;fill:var(--t1)}
 </style>
 <rect class="bg" width="760" height="330" rx="8"/>
 <text class="t" x="20" y="32">Mixed load: 16 concurrent requests (2,048 prompt + 256 output tokens each)</text>
-<text class="st" x="20" y="54">2× Tesla P40 (250 W, PCIe 3.0 x16 + x8), pipeline parallel = 2, Qwen4-35B-A3B UD-Q4_K_XL GGUF.</text>
-<text class="st" x="20" y="71">Both engines: 32 slots, 16,384 tokens per request, shared KV pool of 163,840 tokens.</text>
+<text class="st" x="20" y="54">2x Tesla P40 (250 W), pipeline parallel 2, Qwen4-35B-A3B UD-Q4_K_XL</text>
+<text class="st" x="20" y="71">int8 KV and int8 math on both; 64 slots; largest KV pool each.</text>
 <text class="lg" x="20" y="118">Total throughput (tok/s, higher is better)</text>
 <text class="ax" x="20" y="162">vLLM</text>
-<path class="fa" d="M100,144 H285.8 Q289.8,144 289.8,148 V168 Q289.8,172 285.8,172 H100 Z"><title>vLLM: 517.6</title></path>
-<text class="v" x="297.8" y="162">518</text>
+<path class="fa" d="M100,144 H259.3 Q263.3,144 263.3,148 V168 Q263.3,172 259.3,172 H100 Z"><title>vLLM: 742.3</title></path>
+<text class="v" x="271.3" y="162">742</text>
 <text class="ax" x="20" y="224">llama.cpp</text>
-<path class="fb" d="M100,206 H253.1 Q257.1,206 257.1,210 V230 Q257.1,234 253.1,234 H100 Z"><title>llama.cpp: 428.4</title></path>
-<text class="v" x="265.1" y="224">428</text>
+<path class="fb" d="M100,206 H188.8 Q192.8,206 192.8,210 V230 Q192.8,234 188.8,234 H100 Z"><title>llama.cpp: 422.0</title></path>
+<text class="v" x="200.8" y="224">422</text>
 <text class="lg" x="390" y="118">Mean time to first token (s, lower is better)</text>
 <text class="ax" x="390" y="162">vLLM</text>
-<path class="fa" d="M470,144 H543.1 Q547.1,144 547.1,148 V168 Q547.1,172 543.1,172 H470 Z"><title>vLLM: 8.8</title></path>
-<text class="v" x="555.1" y="162">8.8 s</text>
+<path class="fa" d="M470,144 H507.5 Q511.5,144 511.5,148 V168 Q511.5,172 507.5,172 H470 Z"><title>vLLM: 4.7</title></path>
+<text class="v" x="519.5" y="162">4.7 s</text>
 <text class="ax" x="390" y="224">llama.cpp</text>
-<path class="fb" d="M470,206 H644.4 Q648.4,206 648.4,210 V230 Q648.4,234 644.4,234 H470 Z"><title>llama.cpp: 20.3</title></path>
-<text class="v" x="656.4" y="224">20.3 s</text>
+<path class="fb" d="M470,206 H642.8 Q646.8,206 646.8,210 V230 Q646.8,234 642.8,234 H470 Z"><title>llama.cpp: 20.1</title></path>
+<text class="v" x="654.8" y="224">20.1 s</text>
 <text class="st" x="20" y="318">vllm bench serve, random prompts, ignore_eos, temperature 0. MTP off.</text>
 </svg>

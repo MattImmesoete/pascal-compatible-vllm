@@ -62,6 +62,12 @@ the script exits with status 6. Other exit statuses: 5 when the KV pools differ,
 
 ## What is held equal in a comparison
 
+The results published on 2026-12-08 give **each engine its largest KV pool** instead of a matched one: one run per
+engine (`PHASES=vllm` with `VLLM_ARGS="--gpu-memory-utilization 0.95 --no-enable-prefix-caching"`, and
+`PHASES=llama` with `KV_POOL` set to llama.cpp's largest pool), `SLOTS=64` and `DECODE_CS="2 4 8 16 32 64"` for the
+int8 KV comparison. The two result sets are put in one directory (`vllm_*.json`, `llama_*.json`) for `make_charts.py`.
+The matched mode below is still the script's default.
+
 * **Reservations.** Both engines get `SLOTS` concurrent sequences (32), `CTX` tokens per request (16,384) and one shared
   KV pool of `KV_POOL` tokens (163,840). llama.cpp: `-np SLOTS -kvu -c KV_POOL --kv-unified-per-slot CTX`. vLLM:
   `--max-num-seqs SLOTS --max-model-len CTX --num-gpu-blocks-override KV_BLOCKS`. vLLM reports its pool as

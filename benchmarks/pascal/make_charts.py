@@ -20,7 +20,7 @@ import json
 import os
 from html import escape
 
-CONC = [1, 2, 4, 8, 16, 32]
+CONC = [1, 2, 4, 8, 16, 32]  # set from the results when they go further
 MTP_CONC = [1, 2, 4, 8]
 PREFILL = [
     ("1 × 2k", "prefill1_2048"),
@@ -222,13 +222,13 @@ def mixed_chart(title, sub, mixed, note):
         (
             "Total throughput (tok/s, higher is better)",
             {e: m["total_token_throughput"] for e, m in mixed.items()},
-            600,
+            axis(max(m["total_token_throughput"] for m in mixed.values()))[0],
             False,
         ),
         (
             "Mean time to first token (s, lower is better)",
             {e: m["mean_ttft_ms"] / 1000 for e, m in mixed.items()},
-            25,
+            axis(max(m["mean_ttft_ms"] for m in mixed.values()) / 1000)[0],
             True,
         ),
     ]
@@ -253,6 +253,14 @@ def mixed_chart(title, sub, mixed, note):
 
 def fmt_int(v):
     return f"{v:,.0f}"
+
+
+def axis(vmax):
+    """(top, step) of an axis from 0 that holds vmax with room for its label."""
+    for step in (5, 10, 25, 50, 100, 200, 500, 1000):
+        if vmax * 1.12 <= step * 6:
+            break
+    return step * (int(vmax * 1.12 / step) + 1), step
 
 
 def pct_range(vals, refs):
@@ -357,7 +365,7 @@ def tables(run, prefixes, decode, decode1, prefill, mixed, mtp, mtp1):
         "",
         "## Figures quoted in prose (summary, README, pascal_gguf_qwen4.md)",
         "",
-        f"* Total output tokens/s at 32 concurrent: vLLM {decode[v][-1]:.0f}, "
+        f"* Total output tokens/s at {CONC[-1]} concurrent: vLLM {decode[v][-1]:.0f}, "
         f"llama.cpp {decode[ll][-1]:.0f}",
         "* vLLM's total output tokens/s over llama.cpp's from 4 concurrent up: "
         + pct_range(decode[v][lo4:], decode[ll][lo4:]),
@@ -398,6 +406,11 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     prefixes = dict(zip(NAMES, (a.vllm_prefix, a.llama_prefix)))
     run = a.results
+    if all(
+        os.path.exists(os.path.join(run, f"{p}_decode_c64.json"))
+        for p in prefixes.values()
+    ):
+        CONC.append(64)
 
     # total output tokens/s (output_throughput, TTFT included) at every concurrency
     decode = {
@@ -421,8 +434,7 @@ def main():
             [a.setup, a.reservation, TOTAL_OUT_LINE],
             CONC,
             decode,
-            200,
-            50,
+            *axis(max(max(v) for v in decode.values())),
             "total output tok/s",
             "concurrent requests (256 in, 256 out; 1 request: 512 out)",
             f"Higher is better. {method} MTP off.",
@@ -432,8 +444,7 @@ def main():
             [a.setup, a.reservation + " One output token per request."],
             [c for c, _ in PREFILL],
             prefill,
-            1400,
-            200,
+            *axis(max(max(v) for v in prefill.values())),
             "prompt tok/s",
             "Higher is better. 1 × N: one request, N / time to first token. "
             "4 × 4k, 8 × 4k: concurrent requests, total prompt tokens / time.",

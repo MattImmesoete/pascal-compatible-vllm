@@ -151,9 +151,10 @@ speculative decoding, comparing each cached request with the same request comput
 
 ## Performance
 
-Two Tesla P40 (250 W, PCIe 3.0 x16 + x8), `-pp 2`, against llama.cpp with the same memory reservations: 179 total
-output tokens/s at 32 concurrent requests (llama.cpp 148), 37.8 tokens/s decode speed for one request (1000 / time per
-output token; llama.cpp 44.1), about 1,000 prompt tokens/s of prefill under load. Full results, setup and method:
+Two Tesla P40 (250 W, PCIe 3.0 x16 + x8), `-pp 2`, int8 KV cache and int8 kernels against llama.cpp with a q8_0 KV
+cache: 272 total output tokens/s at 64 concurrent requests (llama.cpp 142), about 1,750 prompt tokens/s of prefill,
+and 37.3 tokens/s decode speed for one request (llama.cpp 43.4). With the defaults (FP16, FP32): 185 tokens/s at 32
+requests, about 945 prompt tokens/s. Full results, setup and method:
 [Performance on Pascal GPUs](pascal_performance.md). One-card figures will follow.
 
 ## Requirements and limits

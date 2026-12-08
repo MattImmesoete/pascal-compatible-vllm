@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="s" viewBox="0 0 760 330" width="760" height="330" role="img" aria-label="Mixed load: 16 concurrent requests (2,048 prompt + 256 output tokens each)">
+<style>
+.s{--surface:#ffffff;--t1:#191919;--t2:#666666;--grid:#e6e6e6;--axis:#bdbdbd;
+--a:#257de0;--b:#f47230}
+@media (prefers-color-scheme: dark){.s{--surface:#191919;--t1:#efefef;--t2:#9c9c9c;
+--grid:#2e2e2e;--axis:#555555;--a:#338ced;--b:#e76624}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,
+sans-serif;fill:var(--t1)}
+.t{font-size:17px;font-weight:600}.st{font-size:12.5px;fill:var(--t2)}
+.ax{font-size:12px;fill:var(--t2)}.v{font-size:12px;font-weight:600}
+.lg{font-size:13px}.g{stroke:var(--grid);stroke-width:1}
+.bl{stroke:var(--axis);stroke-width:1}
+.la{stroke:var(--a);stroke-width:2;fill:none}
+.lb{stroke:var(--b);stroke-width:2;fill:none}
+.ma{fill:var(--a);stroke:var(--surface);stroke-width:2}
+.mb{fill:var(--b);stroke:var(--surface);stroke-width:2}
+.fa{fill:var(--a)}.fb{fill:var(--b)}.bg{fill:var(--surface)}
+</style>
+<rect class="bg" width="760" height="330" rx="8"/>
+<text class="t" x="20" y="32">Mixed load: 16 concurrent requests (2,048 prompt + 256 output tokens each)</text>
+<text class="st" x="20" y="54">2x Tesla P40 (250 W), pipeline parallel 2, Qwen4-35B-A3B UD-Q4_K_XL</text>
+<text class="st" x="20" y="71">FP16 KV; vLLM FP32, llama.cpp int8 math; 32 slots.</text>
+<text class="lg" x="20" y="118">Total throughput (tok/s, higher is better)</text>
+<text class="ax" x="20" y="162">vLLM</text>
+<path class="fa" d="M100,144 H285.3 Q289.3,144 289.3,148 V168 Q289.3,172 285.3,172 H100 Z"><title>vLLM: 516.3</title></path>
+<text class="v" x="297.3" y="162">516</text>
+<text class="ax" x="20" y="224">llama.cpp</text>
+<path class="fb" d="M100,206 H253.9 Q257.9,206 257.9,210 V230 Q257.9,234 253.9,234 H100 Z"><title>llama.cpp: 430.7</title></path>
+<text class="v" x="265.9" y="224">431</text>
+<text class="lg" x="390" y="118">Mean time to first token (s, lower is better)</text>
+<text class="ax" x="390" y="162">vLLM</text>
+<path class="fa" d="M470,144 H543.0 Q547.0,144 547.0,148 V168 Q547.0,172 543.0,172 H470 Z"><title>vLLM: 8.8</title></path>
+<text class="v" x="555.0" y="162">8.8 s</text>
+<text class="ax" x="390" y="224">llama.cpp</text>
+<path class="fb" d="M470,206 H643.9 Q647.9,206 647.9,210 V230 Q647.9,234 643.9,234 H470 Z"><title>llama.cpp: 20.2</title></path>
+<text class="v" x="655.9" y="224">20.2 s</text>
+<text class="st" x="20" y="318">vllm bench serve, random prompts, ignore_eos, temperature 0. MTP off.</text>
+</svg>
