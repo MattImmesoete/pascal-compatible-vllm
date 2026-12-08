@@ -35,6 +35,9 @@ set -uo pipefail
 : "${CTX:=16384}"                # tokens per request (vLLM --max-model-len, llama.cpp --kv-unified-per-slot)
 : "${OUT:=pascal_bench_$(date -u +%Y%m%dT%H%M%SZ)}"
 : "${SEED_BASE:=1000}"           # added to the per-workload seed
+: "${DECODE_CS:=2 4 8 16 32}"     # concurrencies of the decode workloads (besides 1); raise SLOTS with them
+: "${VLLM_ARGS:=}"               # extra `vllm serve` arguments, e.g. "--kv-cache-dtype int8_per_token_head"
+: "${LLAMA_ARGS:=}"              # extra llama-server arguments, e.g. "-ctk q8_0 -ctv q8_0"
 : "${MAX_TEMP:=83}"              # abort when any GPU in use reaches this temperature (C)
 : "${COOL_TEMP:=50}"             # before each server launch, wait until every GPU in use is at or below this (C) ...
 : "${COOL_WAIT:=300}"            # ... or this many seconds have passed
@@ -245,7 +248,7 @@ sweep() {  # prefix port mode(full|mtp); WORKLOADS=all|prefill|decode selects a 
   fi
   [ "$w" = prefill ] && return
   bench "$p" decode_c1 "$port" --random-input-len 256 --random-output-len 512 --max-concurrency 1 --num-prompts 4
-  local cs="2 4 8 16 32"
+  local cs=$DECODE_CS
   [ "$mode" = mtp ] && cs="2 4 8"  # the MTP pool holds fewer sequences
   for c in $cs; do
     bench "$p" "decode_c$c" "$port" --random-input-len 256 --random-output-len 256 --max-concurrency "$c" \
@@ -267,7 +270,7 @@ vllm_run() {  # name pool blocks mode extra-args...
   SERVER=$OUT/$n.pgid
   (CUDA_VISIBLE_DEVICES=$GPUS setsid "$VLLM" serve "$GGUF" --tokenizer "$TOKENIZER" -pp "$PP" --max-model-len "$CTX" \
     --max-num-seqs "$SLOTS" "${pool_args[@]}" --served-model-name "$SERVED_NAME" \
-    --host 127.0.0.1 --port "$VLLM_PORT" "$@" >"$OUT/$n.serve.log" 2>&1 &
+    --host 127.0.0.1 --port "$VLLM_PORT" $VLLM_ARGS "$@" >"$OUT/$n.serve.log" 2>&1 &
     echo $! >"$OUT/$n.pgid")
   if wait_ready "$OUT/$n.pgid" "$VLLM_PORT"; then
     local kv
@@ -298,7 +301,7 @@ llama_run() {  # name pool mode extra-args...
   # one unified KV pool shared by SLOTS slots, CTX tokens per slot; no prompt cache (vLLM runs without prefix caching)
   (CUDA_VISIBLE_DEVICES=$GPUS setsid "$LLAMA_SERVER" -m "$GGUF" --alias "$SERVED_NAME" --host 127.0.0.1 \
     --port "$LLAMA_PORT" -ngl 99 -sm layer -fa on -np "$SLOTS" -kvu -c "$pool" --kv-unified-per-slot "$CTX" \
-    -t "$THREADS" --no-cache-prompt "$@" >"$OUT/$n.serve.log" 2>&1 &
+    -t "$THREADS" --no-cache-prompt $LLAMA_ARGS "$@" >"$OUT/$n.serve.log" 2>&1 &
     echo $! >"$OUT/$n.pgid")
   if wait_ready "$OUT/$n.pgid" "$LLAMA_PORT"; then
     grep -q "retrying without pipeline" "$OUT/$n.serve.log" &&

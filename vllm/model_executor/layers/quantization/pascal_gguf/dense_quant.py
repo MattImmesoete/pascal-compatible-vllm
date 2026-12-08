@@ -12,9 +12,12 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearMethodBase
 
 from .quants import FORMATS
+
+logger = init_logger(__name__)
 
 _SRC = os.path.join(os.path.dirname(__file__), "pascal_gguf_dense.cu")
 _ext = None
@@ -222,6 +225,105 @@ def dq_dp4a(codes: torch.Tensor, scales: torch.Tensor, x: torch.Tensor):
     return y
 
 
+# ---------------------------------------------------------------------------
+# Decode batches with int8 activations (PASCAL_GGUF_DECODE_DP4A=1)
+
+# Token range of the decode DP4A kernel. From a kernel micro-benchmark (P40,
+# 2026-12-08, Qwen4 shapes, activation rounding included): the large layers and
+# the output head are at parity with the exact paths at M=4 and 1.5x / 1.5x as
+# fast at M=8; at M=64 it is 2-4x as fast as dequantize + F.linear. Above the
+# upper bound an eager call is taken to be a prefill chunk and keeps the prefill
+# choice; inside a CUDA graph capture every call is a decode step.
+DECODE_DP4A_MIN_M = 8
+DECODE_DP4A_MAX_M = 64
+
+_DECODE_CHUNK = 64  # tokens the scratch holds; larger calls run in chunks
+_DECODE_PART = _DECODE_CHUNK * 8192  # fp32 partial sums of a split K
+# (device index, pool) -> (xq, xs, part). Allocated while the weights are
+# processed, never inside a graph. Shared-expert layers have their own pool:
+# they may run on a side stream beside the main one.
+_SCRATCH: dict = {}
+
+
+def decode_dp4a_forced() -> bool:
+    """Test knob: every call of any size takes the decode kernel."""
+    return os.environ.get("PASCAL_GGUF_DECODE_DP4A_FORCE") == "1"
+
+
+def decode_dp4a_enabled(device) -> bool:
+    return (
+        os.environ.get("PASCAL_GGUF_DECODE_DP4A") == "1" or decode_dp4a_forced()
+    ) and torch.cuda.get_device_capability(device) == (6, 1)
+
+
+def decode_dp4a_wanted(g: int, x: torch.Tensor, m: int) -> bool:
+    """Whether this call uses the decode DP4A kernel.
+
+    Opt-in, sm_61 only: activations are rounded to int8 per 32 values.
+    """
+    if x.dtype != torch.float16 or m < 1 or not decode_dp4a_enabled(x.device):
+        return False
+    if decode_dp4a_forced():
+        return True
+    if m < DECODE_DP4A_MIN_M:
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    # an eager call that the prefill GEMM serves stays with it
+    return m <= DECODE_DP4A_MAX_M and not dp4a_wanted(g, x, m)
+
+
+def prepare_decode_scratch(device: torch.device, k: int, pool: str):
+    """Allocates (or grows) the scratch of ``pool`` for layers of input size K."""
+    key = (device.index, pool)
+    have = _SCRATCH.get(key)
+    if have is not None and have[0].numel() >= _DECODE_CHUNK * k // 4:
+        return have
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "pascal_gguf decode DP4A: no scratch was prepared before the CUDA "
+            "graph capture"
+        )
+    _SCRATCH[key] = (
+        torch.empty(_DECODE_CHUNK * k // 4, dtype=torch.int32, device=device),
+        torch.empty(_DECODE_CHUNK * k // 32, dtype=torch.float32, device=device),
+        torch.empty(_DECODE_PART, dtype=torch.float32, device=device),
+    )
+    return _SCRATCH[key]
+
+
+def decode_config(n: int, k: int, m: int) -> tuple[int, int]:
+    """(tile tokens, K split) of the decode kernel for an [n, k] weight.
+
+    The split depends on the shape only: it fixes the order of each output's sum,
+    so a token's result does not depend on how many others share the call. The
+    tile size changes speed, not results. A split fills the GPU with blocks when
+    there are few rows (at most 128 blocks of 64 rows, at least 8 groups of 32
+    values each).
+    """
+    bm = 32 if m > 16 or n >= 12288 else 16
+    blocks, ks = -(-n // 64), 1
+    while ks < 16 and blocks * ks * 2 <= 128 and (k // 32) // (ks * 2) >= 8:
+        ks *= 2
+    return bm, ks
+
+
+def dq_decode(
+    codes: torch.Tensor, scales: torch.Tensor, x: torch.Tensor, pool: str = "main"
+):
+    """fp16 [M, N] = x . W^T with int8-rounded activations, graph safe."""
+    n, k = codes.shape
+    m = x.shape[0]
+    if x.stride(-1) != 1 or x.stride(0) % 8 or x.data_ptr() % 16:
+        x = x.contiguous()
+    xq, xs, part = prepare_decode_scratch(x.device, k, pool)
+    y = torch.empty(m, n, dtype=torch.float16, device=x.device)
+    bm, ks = decode_config(n, k, m)
+    g = group_of(scales, codes)
+    load_ext().dq_decode(codes, scales, g, x, y, xq, xs, part, bm, ks)
+    return y
+
+
 def kernel_config(n: int, k: int, m: int) -> tuple[int, int, int]:
     """(mt, r, ks) for an [n, k] weight and m tokens (D3-3 K1 sweep winners). KS depends on the shape only, so a
     token's result does not depend on how many other tokens share the call: decode is batch-invariant up to
@@ -242,7 +344,11 @@ class PascalGgufDenseLinearMethod(LinearMethodBase):
     Small token counts (decode) use the small-M kernel; larger calls dequantize into a bounded fp16 workspace that is
     bit-identical to the weight the unquantized path loads and call the same ``F.linear``.
     With ``PASCAL_GGUF_DENSE_DP4A=1`` (sm_61), calls of at least ``DP4A_MIN_M``
-    tokens use the int8-activation GEMM instead.
+    tokens use the int8-activation GEMM instead. With
+    ``PASCAL_GGUF_DECODE_DP4A=1`` (sm_61), calls of ``DECODE_DP4A_MIN_M`` to
+    ``DECODE_DP4A_MAX_M`` tokens, and every call of at least
+    ``DECODE_DP4A_MIN_M`` tokens inside a CUDA graph capture, use the decode
+    int8-activation kernel (also for the Q6_K output head).
     """
 
     # fp16 workspace bound per call (80 MiB). Must cover every dense linear layer (largest: QSA qkv_proj 13312 x 2560 =
@@ -256,6 +362,8 @@ class PascalGgufDenseLinearMethod(LinearMethodBase):
         self.qtype, self.g = qtype, QTYPE_GROUP[qtype]
         self.sbytes = 2 if self.g == 32 else 4
         self.gguf_names = list(gguf_names)
+        shared = any("_shexp." in name for name in self.gguf_names)
+        self.pool = "shexp" if shared else "main"
 
     def create_weights(
         self,
@@ -300,6 +408,13 @@ class PascalGgufDenseLinearMethod(LinearMethodBase):
             codes, requires_grad=False
         )  # [N, K]: shape introspection still works
         layer.register_buffer("dq_scales", scales, persistent=False)
+        if codes.is_cuda and decode_dp4a_enabled(codes.device):
+            load_ext()
+            prepare_decode_scratch(codes.device, k, self.pool)
+            logger.info_once(
+                "pascal_gguf: decode DP4A is on (%s calls)",
+                "all" if decode_dp4a_forced() else "decode-sized",
+            )
 
     def apply(
         self, layer, x: torch.Tensor, bias: torch.Tensor | None = None
@@ -309,6 +424,11 @@ class PascalGgufDenseLinearMethod(LinearMethodBase):
         lead = x.shape[:-1]
         x2 = x.reshape(-1, k)
         m = x2.shape[0]
+        if decode_dp4a_wanted(self.g, x2, m):
+            y = dq_decode(codes, scales, x2, self.pool)
+            if bias is not None:
+                y += bias
+            return y.reshape(*lead, n)
         if 0 < m <= small_m_max(x.device):
             mt, r, ks = kernel_config(n, k, m)
             xin = x2

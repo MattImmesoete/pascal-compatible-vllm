@@ -88,17 +88,22 @@ Teacher-forced log-probabilities on three prompts (392, 399 and 2,999 positions)
 reference. Speculative (MTP) decoding is as close to the reference as plain decoding. All expert kernels of this path are
 bit-identical to each other.
 
-## DP4A kernels (prefill)
+## DP4A kernels
 
-Experimental, off by default. Both round activations to int8 per 32 values (as llama.cpp does) and multiply with DP4A,
-on Pascal (sm_61) only; decode keeps FP32 activations.
+Experimental, off by default. All round activations to int8 per 32 values (as llama.cpp does) and multiply with DP4A,
+on Pascal (sm_61) only.
 
 * `PASCAL_GGUF_EXPERT_DP4A=1`: the routed experts (Q4_K, Q5_K, Q6_K). With every expert on the GPUs it applies to
   calls of 256 tokens or more (smaller calls use another expert kernel, which has no DP4A path).
 * `PASCAL_GGUF_DENSE_DP4A=1`: the quantized (Q8_0) dense layers, from 64 tokens per call. The LM head and the FP16
   linears are not covered.
 
-These cut-offs are provisional choices that were not tuned on the engine.
+* `PASCAL_GGUF_DECODE_DP4A=1`: the quantized dense layers and the output head in decode steps of 8 tokens or more
+  (about 16 concurrent requests with `-pp 2`, where a step carries about half of them). Short prompt chunks of 8 to 64
+  tokens use it too, and results depend on how many requests share a step.
+
+These cut-offs are provisional choices that were not tuned on the engine. With every one of these on and the int8 KV
+cache, one of the three accuracy prompts is just outside the llama.cpp-relative bar (0.178 against 0.170).
 
 | Two P40s, prefill of a 32k prompt | tokens/s |
 | --- | --- |
@@ -107,7 +112,7 @@ These cut-offs are provisional choices that were not tuned on the engine.
 | experts | 1,395 |
 | both | 1,587 |
 
-* Decode speed is unchanged.
+* The two prefill flags leave decode speed unchanged.
 * Accuracy: against llama.cpp with exact arithmetic on three prompts, mean absolute log-probability difference
   0.155 / 0.100 / 0.093 with both (off: 0.158 / 0.083 / 0.088). On 40k- and 130k-token documents the loss rose by at
   most 0.17%, and the same planted facts were recalled.

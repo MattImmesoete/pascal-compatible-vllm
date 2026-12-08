@@ -54,6 +54,8 @@ the script exits with status 6. Other exit statuses: 5 when the KV pools differ,
 | `MTP_POOL`, `MTP_BLOCKS` | `81920`, `125` | the same for the MTP phases |
 | `VLLM_PORT`, `LLAMA_PORT`, `THREADS` | `8000`, `8080`, `8` | server ports and llama.cpp CPU threads |
 | `WORKLOADS` | `all` | `prefill` or `decode` runs only that part of the suite |
+| `DECODE_CS` | `2 4 8 16 32` | concurrencies of the decode workloads; raise `SLOTS` to match |
+| `VLLM_ARGS`, `LLAMA_ARGS` | unset | extra server arguments for one engine (e.g. an int8 KV cache) |
 | `SEED_BASE` | `1000` | offset of the per-workload seeds |
 | `MAX_TEMP` | `83` | abort at this GPU temperature (C) |
 | `COOL_TEMP`, `COOL_WAIT` | `50`, `300` | before each server launch, wait until every GPU is at or below `COOL_TEMP` C, at most `COOL_WAIT` s |
