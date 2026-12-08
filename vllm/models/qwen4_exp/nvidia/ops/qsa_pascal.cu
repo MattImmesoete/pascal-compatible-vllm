@@ -79,10 +79,40 @@ __device__ __forceinline__ void unpack8(const uint4 u, float* f) {
   }
 }
 
-__device__ __forceinline__ uint4 ldrow(const __half* base, long long off,
+// One lane's 8 dims of a K or V row. fp16: `off` counts halves and the 16 bytes
+// are loaded as one uint4. int8_per_token_head (I8): `off` counts bytes, the 8
+// bytes go to .x/.y and the row's fp32 scale (the 4 bytes after its D data
+// bytes) to .z. K rows are 8-byte aligned, V rows only 4-byte, so two words.
+template <bool I8>
+__device__ __forceinline__ uint4 ldrow(const void* base, long long off,
                                        int lane, bool ok) {
-  return ok ? __ldg(reinterpret_cast<const uint4*>(base + off + lane * LD))
-            : make_uint4(0u, 0u, 0u, 0u);
+  if (!ok) return make_uint4(0u, 0u, 0u, 0u);
+  if constexpr (I8) {
+    const signed char* row = reinterpret_cast<const signed char*>(base) + off;
+    const unsigned* w = reinterpret_cast<const unsigned*>(row + lane * LD);
+    return make_uint4(__ldg(w), __ldg(w + 1),
+                      __ldg(reinterpret_cast<const unsigned*>(row + D)), 0u);
+  } else {
+    return __ldg(reinterpret_cast<const uint4*>(
+        reinterpret_cast<const __half*>(base) + off + lane * LD));
+  }
+}
+
+// The 8 values as floats and the factor still to be applied to them (the int8
+// row scale, folded into the score or probability rather than every element).
+template <bool I8>
+__device__ __forceinline__ float unpack_row(const uint4 u, float* f) {
+  if constexpr (I8) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      f[i] = static_cast<float>(static_cast<signed char>(u.x >> (8 * i)));
+      f[4 + i] = static_cast<float>(static_cast<signed char>(u.y >> (8 * i)));
+    }
+    return __uint_as_float(u.z);
+  } else {
+    unpack8(u, f);
+    return 1.0f;
+  }
 }
 
 // G per-head floats from shared memory as G / 4 float4 loads (G = 12: the three
@@ -101,10 +131,10 @@ __device__ __forceinline__ void load_heads(const float* src, float* dst) {
   }
 }
 
-template <int G>
+template <int G, bool I8>
 __global__ void __launch_bounds__(QSA_WARPS * 32, QSA_MINBLOCKS)
-    qsa_simt_kernel(const __half* __restrict__ q, const __half* __restrict__ kc,
-                    const __half* __restrict__ vc, const int* __restrict__ idx,
+    qsa_simt_kernel(const __half* __restrict__ q, const void* __restrict__ kc,
+                    const void* __restrict__ vc, const int* __restrict__ idx,
                     const int* __restrict__ bt, const int* __restrict__ t2r,
                     __half* __restrict__ out, long long sq_row,
                     long long sq_head, long long sk_block, long long sk_token,
@@ -204,7 +234,7 @@ __global__ void __launch_bounds__(QSA_WARPS * 32, QSA_MINBLOCKS)
 #pragma unroll
     for (int u = 0; u < PFD; u++) {
       const long long o = OFF[u];
-      kr[u] = ldrow(kc, o, lane, u < nk && o >= 0);
+      kr[u] = ldrow<I8>(kc, o, lane, u < nk && o >= 0);
     }
     for (int jb = 0; jb < nk; jb += PFD) {
 #pragma unroll
@@ -215,12 +245,12 @@ __global__ void __launch_bounds__(QSA_WARPS * 32, QSA_MINBLOCKS)
         const int jn = j + PFD;
         if (jn < TILE) {
           const long long on = OFF[jn];
-          kr[u] = ldrow(kc, on, lane, jn < nk && on >= 0);
+          kr[u] = ldrow<I8>(kc, on, lane, jn < nk && on >= 0);
         }
         float s = NEG;
         if (j < nk && o >= 0) {
           float kf[LD];
-          unpack8(cur, kf);
+          const float ks = unpack_row<I8>(cur, kf);
           float v[PADH];
 #pragma unroll
           for (int h = 0; h < PADH; h++) {
@@ -229,6 +259,7 @@ __global__ void __launch_bounds__(QSA_WARPS * 32, QSA_MINBLOCKS)
 #pragma unroll
               for (int i = 0; i < LD; i++) a = fmaf(qf[h][i], kf[i], a);
             }
+            if constexpr (I8) a *= ks;
             v[h] = a;
           }
           // butterfly reduce-scatter over 32 lanes (16 shuffles)
@@ -271,7 +302,7 @@ __global__ void __launch_bounds__(QSA_WARPS * 32, QSA_MINBLOCKS)
 #pragma unroll
     for (int u = 0; u < PFD; u++) {
       const long long o = OFF[u];
-      vr[u] = ldrow(vc, o, lane, u < nk && o >= 0);
+      vr[u] = ldrow<I8>(vc, o, lane, u < nk && o >= 0);
     }
     __syncwarp();
     // ---- online softmax over the tile: lane h (< PADH) owns head h
@@ -317,16 +348,21 @@ __global__ void __launch_bounds__(QSA_WARPS * 32, QSA_MINBLOCKS)
         const int jn = j + PFD;
         if (jn < TILE) {
           const long long on = OFF[jn];
-          vr[u] = ldrow(vc, on, lane, jn < nk && on >= 0);
+          vr[u] = ldrow<I8>(vc, on, lane, jn < nk && on >= 0);
         }
         if (j < nk && o >= 0) {
           float vf[LD];
-          unpack8(cur, vf);
+          float vs = unpack_row<I8>(cur, vf);
 #if QSA_MUTANT == 7  // V always read from kv head 0's slot of the same token
-          unpack8(ldrow(vc, o - (long long)kvh * sk_head, lane, true), vf);
+          vs = unpack_row<I8>(
+              ldrow<I8>(vc, o - (long long)kvh * sk_head, lane, true), vf);
 #endif
           float p[G];
           load_heads<G>(S + j * PADH, p);
+          if constexpr (I8) {
+#pragma unroll
+            for (int h = 0; h < G; h++) p[h] *= vs;
+          }
 #pragma unroll
           for (int h = 0; h < G; h++)
 #pragma unroll
@@ -377,10 +413,11 @@ void qsa_simt(torch::Tensor q, torch::Tensor kc, torch::Tensor vc,
               torch::Tensor idx, torch::Tensor bt, torch::Tensor t2r,
               torch::Tensor out, int64_t topk, int64_t group,
               c10::optional<torch::Tensor> gate) {
+  const bool i8 = kc.scalar_type() == at::kChar;
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf &&
-                  kc.scalar_type() == at::kHalf &&
-                  vc.scalar_type() == at::kHalf,
-              "fp16 CUDA tensors required");
+                  kc.scalar_type() == (i8 ? at::kChar : at::kHalf) &&
+                  vc.scalar_type() == kc.scalar_type(),
+              "fp16 CUDA queries with fp16 or int8 K/V caches required");
   TORCH_CHECK(
       q.dim() == 3 && q.size(2) == D && kc.dim() == 4 && kc.size(3) == D,
       "head_dim must be 256");
@@ -395,11 +432,13 @@ void qsa_simt(torch::Tensor q, torch::Tensor kc, torch::Tensor vc,
   TORCH_CHECK(q.size(1) == kv_heads * group && (group == 8 || group == 12),
               "group size (query heads per kv head) must be 8 (Qwen4-35B-A3B) "
               "or 12 (Qwen3.8-Flash-Next)");
+  // int8 rows: K 8-byte aligned (V follows the K data and scale: 4-byte).
+  const uintptr_t k_align = i8 ? 8 : 16, v_align = i8 ? 4 : 16;
   TORCH_CHECK(((uintptr_t)q.data_ptr() % 16) == 0 &&
-                  ((uintptr_t)kc.data_ptr() % 16) == 0 &&
-                  ((uintptr_t)vc.data_ptr() % 16) == 0 &&
+                  ((uintptr_t)kc.data_ptr() % k_align) == 0 &&
+                  ((uintptr_t)vc.data_ptr() % v_align) == 0 &&
                   ((uintptr_t)out.data_ptr() % 16) == 0,
-              "16-byte aligned base pointers required");
+              "aligned base pointers required");
   TORCH_CHECK((q.stride(0) % 8) == 0 && (q.stride(1) % 8) == 0 &&
                   (kc.stride(0) % 8) == 0 && (kc.stride(1) % 8) == 0 &&
                   (kc.stride(2) % 8) == 0 && (vc.stride(0) % 8) == 0 &&
@@ -431,11 +470,11 @@ void qsa_simt(torch::Tensor q, torch::Tensor kc, torch::Tensor vc,
   const int blocks = (pairs + QSA_WARPS - 1) / QSA_WARPS;
   const size_t smem =
       (size_t)QSA_WARPS * (TILE * PADH + 2 * PADH + 2 * TILE) * sizeof(float);
-#define QSA_LAUNCH(G_)                                                        \
-  qsa_simt_kernel<G_>                                                         \
+#define QSA_LAUNCH(G_, I8_)                                                   \
+  qsa_simt_kernel<G_, I8_>                                                    \
       <<<blocks, QSA_WARPS * 32, smem, c10::cuda::getCurrentCUDAStream()>>>(  \
-          (const __half*)q.data_ptr(), (const __half*)kc.data_ptr(),          \
-          (const __half*)vc.data_ptr(), idx.data_ptr<int>(),                  \
+          (const __half*)q.data_ptr(), kc.data_ptr(), vc.data_ptr(),          \
+          idx.data_ptr<int>(),                                                \
           bt.data_ptr<int>(), t2r.data_ptr<int>(), (__half*)out.data_ptr(),   \
           q.stride(0), q.stride(1), kc.stride(0), kc.stride(1), kc.stride(2), \
           vc.stride(0), vc.stride(1), vc.stride(2), idx.stride(0),            \
@@ -443,9 +482,17 @@ void qsa_simt(torch::Tensor q, torch::Tensor kc, torch::Tensor vc,
           (int)bt.size(0), (int)topk, (int)kc.size(1), (int)bt.size(1),       \
           (int)kv_heads, gate_ptr, sg_row, sg_head)
   if (group == 8) {
-    QSA_LAUNCH(8);
+    if (i8) {
+      QSA_LAUNCH(8, true);
+    } else {
+      QSA_LAUNCH(8, false);
+    }
   } else {
-    QSA_LAUNCH(12);
+    if (i8) {
+      QSA_LAUNCH(12, true);
+    } else {
+      QSA_LAUNCH(12, false);
+    }
   }
 #undef QSA_LAUNCH
   C10_CUDA_KERNEL_LAUNCH_CHECK();

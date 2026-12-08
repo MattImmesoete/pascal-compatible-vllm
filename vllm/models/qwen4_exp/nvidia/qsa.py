@@ -53,9 +53,17 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
     FlashAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionBackend,
+    TritonAttentionImpl,
+)
+from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash_per_token_head_quant,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheSpec,
+    KVQuantMode,
     get_kv_quant_mode,
 )
 
@@ -144,6 +152,9 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
         return super().load_weights(remap_shards())
 
 
+_INT8_PTH = "int8_per_token_head"
+
+
 def qsa_kv_cache_dtype(cache_config: CacheConfig, prefix: str) -> CacheDType:
     """The layer's KV cache dtype, honoring ``--kv-cache-dtype-skip-layers``."""
     if str(extract_layer_index(prefix)) in cache_config.kv_cache_dtype_skip_layers:
@@ -170,7 +181,14 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        "int8_per_token_head",
     ]
+
+    @classmethod
+    def customize_spec(cls, spec):
+        # Per-token-head modes: upstream's page layout, one fp32 scale after
+        # each head's K and V bytes. Other dtypes keep the spec unchanged.
+        return TritonAttentionBackend.customize_spec.__func__(cls, spec)
 
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
@@ -258,7 +276,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         # the parent only uses it there, and do_kv_cache_update reads the
         # attribute at call time.
         real_kv_cache_dtype = kv_cache_dtype
-        if kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        if kv_cache_dtype in ("fp8", "fp8_e4m3", _INT8_PTH):
             kv_cache_dtype = "auto"
         super().__init__(
             num_heads,
@@ -280,11 +298,53 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if self.kv_cache_dtype not in (*_main_kv_dtypes(), "fp8", "fp8_e4m3"):
+        if self.kv_cache_dtype not in (
+            *_main_kv_dtypes(),
+            "fp8",
+            "fp8_e4m3",
+            _INT8_PTH,
+        ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16 (FP16 on CUDA) or FP8-e4m3 main KV cache"
             )
         self.supports_quant_query_input = False
+        self._k_scale_cache = None
+        self._v_scale_cache = None
+
+    def _int8_caches(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """K and V int8 views of an int8_per_token_head cache. Each row's fp32
+        scale follows its head_size bytes (read there by the QSA kernel)."""
+        key_part, value_part = kv_cache.transpose(1, 2).split(
+            kv_cache.shape[-1] // 2, dim=-1
+        )
+        return key_part[..., : self.head_size], value_part[..., : self.head_size]
+
+    def do_kv_cache_update(
+        self,
+        layer: torch.nn.Module,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        if self.kv_cache_dtype != _INT8_PTH:
+            super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+            return
+        # Scale views for the writer (initializes them on first use, before the
+        # first write). The fused prepare writes data and scales itself.
+        TritonAttentionImpl._ensure_scale_caches(self, kv_cache)
+        key_cache, value_cache = self._int8_caches(kv_cache)
+        num_slots = slot_mapping.shape[0]
+        triton_reshape_and_cache_flash_per_token_head_quant(
+            key[:num_slots],
+            value[:num_slots],
+            key_cache,
+            value_cache,
+            self._k_scale_cache,
+            self._v_scale_cache,
+            slot_mapping,
+            kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+        )
 
     def forward_qsa(
         self,
@@ -319,7 +379,13 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise RuntimeError("QSA owner did not provide its top-k buffer")
         logical_indices = topk_buffer[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        is_int8 = self.kv_cache_dtype == _INT8_PTH
+        if is_int8:
+            key_cache, value_cache = self._int8_caches(kv_cache)
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
         k_scale = v_scale = None
         is_fp8 = self.kv_cache_dtype in ("fp8", "fp8_e4m3")
         if is_fp8:
@@ -334,6 +400,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if is_fp8:
             if query.dtype != torch.bfloat16:
                 raise NotImplementedError("Qwen4Exp QSA FP8 K/V requires BF16 Q")
+        elif is_int8:
+            if not qsa_allows_dtype(query.dtype):
+                raise NotImplementedError("Qwen4Exp QSA int8 K/V requires 16-bit Q")
         elif not qsa_allows_dtype(key_cache.dtype) or not qsa_allows_dtype(query.dtype):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16 Q/K/V (FP16 on CUDA) or FP8-e4m3 K/V"
@@ -381,7 +450,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError(
                 "Qwen4Exp QSA currently requires BF16 (FP16 on CUDA)"
             )
-        if cache_config.cache_dtype not in (*_main_kv_dtypes(), "fp8", "fp8_e4m3"):
+        if cache_config.cache_dtype not in (
+            *_main_kv_dtypes(),
+            "fp8",
+            "fp8_e4m3",
+            _INT8_PTH,
+        ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16 (FP16 on CUDA) or FP8-e4m3 main KV cache"
             )
@@ -494,6 +568,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not (
             qsa_allows_dtype(self.kv_cache_torch_dtype)
             or self.kv_cache_torch_dtype == torch.uint8
+            or self.kv_cache_dtype == _INT8_PTH
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16 (FP16 on CUDA) or FP8-e4m3 (uint8) "

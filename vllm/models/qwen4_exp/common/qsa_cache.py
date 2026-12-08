@@ -734,6 +734,8 @@ class QSAStateBackend(AttentionBackend):
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        # main cache only; the side caches stay 16-bit
+        "int8_per_token_head",
     ]
 
     @staticmethod

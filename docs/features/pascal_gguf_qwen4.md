@@ -88,6 +88,20 @@ Teacher-forced log-probabilities on three prompts (392, 399 and 2,999 positions)
 reference. Speculative (MTP) decoding is as close to the reference as plain decoding. All expert kernels of this path are
 bit-identical to each other.
 
+## 8-bit KV cache
+
+Experimental, off by default: `--kv-cache-dtype int8_per_token_head` stores keys and values as int8 with one FP32 scale
+per token and head. Measured on two P40s:
+
+* **Capacity:** about 1.8x the tokens in the same memory (635,915 to 1,143,947).
+* **Speed:** about the same as the FP16 cache: prefill 924 against 927 tokens/s on a 32k prompt; decode 36.1 against
+  36.3 tokens/s for one request and 112.5 against 112.9 for four (8k context).
+* **Accuracy:** against llama.cpp with exact arithmetic on three prompts, mean absolute log-probability difference
+  0.164 / 0.083 / 0.088 (FP16 cache: 0.158 / 0.083 / 0.088). On 40k- and 130k-token documents the loss rose by at most
+  0.12% over the FP16 cache, and the same planted facts were recalled. The long documents were source code.
+* With prefix caching the block doubles to 2,096 tokens, so only prompts longer than that are reused.
+* Not covered: ERNIE (FP16 only), long free-form generations, and the preemption behaviour with prefix caching.
+
 ## Prefix caching
 
 Off by default; `--enable-prefix-caching` turns it on (experimental). It reuses whole blocks of 1,056 tokens, from

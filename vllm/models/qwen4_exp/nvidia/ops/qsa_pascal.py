@@ -57,7 +57,8 @@ def qsa_sparse_paged_attention_simt(
     Args:
         q: ``[rows, heads, 256]`` fp16 queries.
         k_cache: ``[blocks, page, kv_heads, 256]`` fp16 view (token/head strides as
-            in the QSA main cache).
+            in the QSA main cache), or the int8 view of an int8_per_token_head
+            cache, where each row is followed by its fp32 scale.
         v_cache: Same shape and strides as ``k_cache``.
         logical_indices: Packed selection ``[rows, topk + 1]`` int32 (last column is
             the valid-entry count).
