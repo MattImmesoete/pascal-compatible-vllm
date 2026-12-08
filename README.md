@@ -49,9 +49,9 @@ More hardware, models and measurements are on the way.
 3. **Serve ERNIE 5.5 Flash**: [ERNIE 5.5 on Pascal](docs/features/pascal_gguf_ernie55.md).
 4. **Reproduce the benchmarks**: [benchmarks/pascal](benchmarks/pascal/README.md).
 
-Security reports: [SECURITY.md](SECURITY.md). Third-party code and attribution: [NOTICE](NOTICE). Thanks to the vLLM
-project, Baidu (ERNIE), ggml/llama.cpp (the GGUF format and the reference this fork is checked against) and Unsloth (the
-quantized checkpoints).
+Contributing (issue first): [CONTRIBUTING.md](.github/CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
+Third-party code and attribution: [NOTICE](NOTICE). Thanks to the vLLM project, Baidu (ERNIE), ggml/llama.cpp (the GGUF
+format and the reference this fork is checked against) and Unsloth (the quantized checkpoints).
 
 ---
 
