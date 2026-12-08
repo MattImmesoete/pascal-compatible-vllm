@@ -1514,6 +1514,202 @@ __global__ void __launch_bounds__(256)
   VT* __restrict__ dst = reinterpret_cast<VT*>(raw + (long long)dst_slot * eb);
   for (long long i = b0 + threadIdx.x; i < b1; i += blockDim.x) dst[i] = src[i];
 }
+
+// ---- DP4A expert GEMM for Q4_K / Q5_K (opt-in PASCAL_GGUF_EXPERT_DP4A=1)
+//
+// Activations are rounded per group of 32 to int8, q = round(x / s) with
+// s = max|x| / 127 (llama.cpp's Q8_1), stored as 8 words plus {s, s * sum(q)}.
+// A K-quant weight is d * sc * code - dmin * m (codes 0..15, Q5_K 0..31), so
+//   dot = s * (d * sc) * dp4a(code, q) - (dmin * m) * (s * sum(q)).
+// Block: 128 threads = 8 token groups x 16 row groups over a 32-token x 32-row
+// tile; each output is one chain over K in order (independent of the other
+// tokens of the call). Activations are NOT exact: outputs differ from the fp32
+// kernels by the rounding.
+__global__ void quantize_q8s_kernel(const float* __restrict__ x,
+                                    uint32_t* __restrict__ xq,
+                                    float2* __restrict__ sc, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float v[32];
+  const float4* p = reinterpret_cast<const float4*>(x + i * 32);
+  float amax = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    const float4 a = p[k];
+    v[4 * k] = a.x;
+    v[4 * k + 1] = a.y;
+    v[4 * k + 2] = a.z;
+    v[4 * k + 3] = a.w;
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)),
+                             fmaxf(fabsf(a.z), fabsf(a.w))));
+  }
+  const float s = amax / 127.f;
+  const float inv = amax > 0.f ? 127.f / amax : 0.f;
+  int sum = 0;
+  uint32_t w[8];
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    uint32_t word = 0;
+#pragma unroll
+    for (int b = 0; b < 4; b++) {
+      const int q = __float2int_rn(v[4 * k + b] * inv);
+      sum += q;
+      word |= (uint32_t)(q & 0xFF) << (8 * b);
+    }
+    w[k] = word;
+  }
+  uint4* o = reinterpret_cast<uint4*>(xq + i * 8);
+  o[0] = make_uint4(w[0], w[1], w[2], w[3]);
+  o[1] = make_uint4(w[4], w[5], w[6], w[7]);
+  sc[i] = make_float2(s, s * (float)sum);
+}
+
+constexpr int DP_BM = 32, DP_KG = 4, DP_BN = 32;
+
+template <int QT, bool FUSED>
+__global__ void __launch_bounds__(128)
+    moe_dp4a_kq_kernel(const uint8_t* __restrict__ raw, long long expert_stride,
+                       long long off_a, long long off_b,
+                       const uint32_t* __restrict__ xq,
+                       const float2* __restrict__ xsc, int ngroups, int nrows,
+                       const int* __restrict__ tok_idx,
+                       const int* __restrict__ tok_start, float* __restrict__ y,
+                       const int* __restrict__ slots) {
+  static_assert(QT == 9 || QT == 10, "Q4_K and Q5_K");
+  constexpr int BM = DP_BM, KG = DP_KG, BN = DP_BN;
+  constexpr int TN = BN / 16, TM = BM / 8, NW = FUSED ? 2 : 1;
+  constexpr int QB = qt_bytes(QT), CODES = QT == 10 ? 48 : 16;
+  // [..][word][row]: the lanes of a warp read neighbouring rows, i.e.
+  // neighbouring banks ([row][word] serializes them, 4x slower)
+  __shared__ __align__(16) uint32_t Ws[KG][NW][8][BN];  // one code per byte
+  __shared__ __align__(16) float2 Wd[KG][NW][BN];       // {d * sc, dmin * m}
+  __shared__ __align__(16) uint32_t Xs[KG][BM][8];
+  __shared__ float2 Xd[KG][BM];  // {s, s * sum(q)}
+  const int tid = threadIdx.x;
+  const int e = blockIdx.y;
+  const int t0 = tok_start[e], t1 = tok_start[e + 1];
+  if (t1 <= t0) return;
+  const long long src = slots ? (long long)slots[e] : (long long)e;
+  const uint8_t* base = raw + src * expert_stride;
+  const long long row_len = (long long)(ngroups / 8) * QB;
+  const int row0 = blockIdx.x * BN;
+  const int tg = tid >> 4, rg = tid & 15;
+  for (int tb = t0; tb < t1; tb += BM) {
+    const int nt = min(BM, t1 - tb);
+    float acc[TM][TN][NW];
+#pragma unroll
+    for (int t = 0; t < TM; t++)
+#pragma unroll
+      for (int r = 0; r < TN; r++)
+#pragma unroll
+        for (int w = 0; w < NW; w++) acc[t][r][w] = 0.f;
+    for (int g0 = 0; g0 < ngroups; g0 += KG) {
+      __syncthreads();
+      // weights: one item = (group pair, row, w); the pair shares 32 code
+      // bytes (low / high nibbles)
+      for (int i = tid; i < (KG / 2) * BN * NW; i += 128) {
+        const int w = i % NW, r = (i / NW) % BN, p = i / (NW * BN);
+        const int g = g0 + 2 * p, sb = g & 7;
+        const int row = min(row0 + r, nrows - 1);
+        const uint8_t* b = base + (w ? off_b : off_a) +
+                           (long long)row * row_len + (long long)(g >> 3) * QB;
+        const uint4 h = *reinterpret_cast<const uint4*>(b);
+        const uint32_t s[3] = {h.y, h.z, h.w};
+        const float d = h2f_bits(h.x & 0xFFFFu), dmin = h2f_bits(h.x >> 16);
+#pragma unroll
+        for (int u = 0; u < 2; u++) {  // ggml get_scale_min_k4
+          const int j = sb + u;
+          int sc, mi;
+          if (j < 4) {
+            sc = (int)(byte_of(s, j) & 63);
+            mi = (int)(byte_of(s, j + 4) & 63);
+          } else {
+            sc = (int)((byte_of(s, j + 4) & 0xF) |
+                       ((byte_of(s, j - 4) >> 6) << 4));
+            mi = (int)((byte_of(s, j + 4) >> 4) | ((byte_of(s, j) >> 6) << 4));
+          }
+          Wd[2 * p + u][w][r] = make_float2(d * (float)sc, dmin * (float)mi);
+        }
+        uint32_t c[8];
+        ld32b_a16(b + CODES + (sb >> 1) * 32, c);
+        uint32_t hi[8];
+        if (QT == 10) ld32b_a16(b + 16, hi);  // the 5th bit of every code
+#pragma unroll
+        for (int v = 0; v < 8; v++) {
+          uint32_t lo_w = c[v] & 0x0F0F0F0Fu;
+          uint32_t hi_w = (c[v] >> 4) & 0x0F0F0F0Fu;
+          if (QT == 10) {
+            lo_w |= ((hi[v] >> sb) & 0x01010101u) << 4;
+            hi_w |= ((hi[v] >> (sb + 1)) & 0x01010101u) << 4;
+          }
+          Ws[2 * p][w][v][r] = lo_w;
+          Ws[2 * p + 1][w][v][r] = hi_w;
+        }
+      }
+      // activations: one item = (step group, token)
+      for (int i = tid; i < KG * BM; i += 128) {
+        const int j = i % BM, k = i / BM;
+        if (j >= nt) continue;
+        const long long at = (long long)tok_idx[tb + j] * ngroups + g0 + k;
+        const uint4* p = reinterpret_cast<const uint4*>(xq + at * 8);
+        reinterpret_cast<uint4*>(&Xs[k][j][0])[0] = p[0];
+        reinterpret_cast<uint4*>(&Xs[k][j][0])[1] = p[1];
+        Xd[k][j] = xsc[at];
+      }
+      __syncthreads();
+      if (tg * TM >= nt) continue;
+#pragma unroll
+      for (int k = 0; k < KG; k++) {
+        uint4 xa[TM], xb[TM];
+        float2 xd[TM];
+#pragma unroll
+        for (int t = 0; t < TM; t++) {  // tokens past nt: stale, never stored
+          const int j = tg * TM + t;
+          xa[t] = reinterpret_cast<const uint4*>(&Xs[k][j][0])[0];
+          xb[t] = reinterpret_cast<const uint4*>(&Xs[k][j][0])[1];
+          xd[t] = Xd[k][j];
+        }
+#pragma unroll
+        for (int r = 0; r < TN; r++) {
+#pragma unroll
+          for (int w = 0; w < NW; w++) {
+            const int row = rg + 16 * r;
+            uint32_t c[8];
+#pragma unroll
+            for (int v = 0; v < 8; v++) c[v] = Ws[k][w][v][row];
+            const float2 wd = Wd[k][w][row];
+#pragma unroll
+            for (int t = 0; t < TM; t++) {
+              int s = __dp4a((int)c[0], (int)xa[t].x, 0);
+              s = __dp4a((int)c[1], (int)xa[t].y, s);
+              s = __dp4a((int)c[2], (int)xa[t].z, s);
+              s = __dp4a((int)c[3], (int)xa[t].w, s);
+              s = __dp4a((int)c[4], (int)xb[t].x, s);
+              s = __dp4a((int)c[5], (int)xb[t].y, s);
+              s = __dp4a((int)c[6], (int)xb[t].z, s);
+              s = __dp4a((int)c[7], (int)xb[t].w, s);
+              acc[t][r][w] = fmaf((float)s, wd.x * xd[t].x,
+                                  fmaf(-wd.y, xd[t].y, acc[t][r][w]));
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < TM; t++) {
+      const int j = tg * TM + t;
+      if (j >= nt) continue;
+#pragma unroll
+      for (int r = 0; r < TN; r++) {
+        const int row = row0 + rg + 16 * r;
+        if (row >= nrows) continue;
+        const float a = acc[t][r][0];
+        y[(long long)(tb + j) * nrows + row] =
+            FUSED ? (a / (1.f + expf(-a))) * acc[t][r][NW - 1] : a;
+      }
+    }
+  }
+}
 }  // namespace
 
 // ids: [T, k] int32 or int64 (contiguous). Returns {uniq [n_max], starts [n_max
@@ -1780,6 +1976,74 @@ static bool smem_qt_enabled(int64_t qtype) {
 
 // PASCAL_GGUF_EXPERT_GEMM=1: tiled (prefill) K-quant expert calls use the
 // register-tiled GEMM (not bit-identical to the mmvq kernels; see the kernel).
+// DP4A applies to Q4_K / Q5_K calls of at least this many tokens on sm_61:
+// below it the gain is small and decode keeps its exact fp32 activations.
+constexpr int64_t DP4A_MIN_TOKENS = 64;
+
+static bool expert_dp4a_enabled() {
+  const char* v = std::getenv("PASCAL_GGUF_EXPERT_DP4A");
+  return v != nullptr && std::string(v) == "1";
+}
+
+// Runs the DP4A kernel when it applies; false = the caller takes its fp32 path.
+static bool try_expert_dp4a(const at::Tensor& raw, int64_t qtype,
+                            int64_t expert_stride, int64_t off_a, int64_t off_b,
+                            bool fused, const at::Tensor& x, int64_t nrows,
+                            const at::Tensor& tok_idx,
+                            const at::Tensor& tok_start, at::Tensor& y,
+                            const int* slots, int64_t rb) {
+  const int64_t k = x.size(1), tokens = x.size(0);
+  if (!expert_dp4a_enabled() || (qtype != 9 && qtype != 10) ||
+      tokens < DP4A_MIN_TOKENS || k % 256 != 0)
+    return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(raw.data_ptr());
+  if ((base + off_a) % 16 || (fused && off_b % 16) || expert_stride % 16 ||
+      rb % 16)
+    return false;
+  int major = 0, minor = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                         raw.device().index());
+  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                         raw.device().index());
+  if (major != 6 || minor != 1) return false;
+  auto st = at::cuda::getCurrentCUDAStream();
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(st,
+                        &capture);  // the scratch buffers need an eager call
+  if (capture != cudaStreamCaptureStatusNone) return false;
+  const int64_t groups = k / 32, n = tokens * groups;
+  at::Tensor xq = at::empty({n, 8}, x.options().dtype(at::kInt));
+  at::Tensor sc = at::empty({n, 2}, x.options().dtype(at::kFloat));
+  quantize_q8s_kernel<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(
+      x.data_ptr<float>(), reinterpret_cast<uint32_t*>(xq.data_ptr<int>()),
+      reinterpret_cast<float2*>(sc.data_ptr<float>()), n);
+  const dim3 grid((unsigned)((nrows + DP_BN - 1) / DP_BN),
+                  (unsigned)(tok_start.numel() - 1));
+#define RUN_DP(QT, F)                                                     \
+  moe_dp4a_kq_kernel<QT, F><<<grid, 128, 0, st>>>(                        \
+      raw.data_ptr<uint8_t>(), expert_stride, off_a, off_b,               \
+      reinterpret_cast<const uint32_t*>(xq.data_ptr<int>()),              \
+      reinterpret_cast<const float2*>(sc.data_ptr<float>()), (int)groups, \
+      (int)nrows, tok_idx.data_ptr<int>(), tok_start.data_ptr<int>(),     \
+      y.data_ptr<float>(), slots)
+  if (qtype == 9) {
+    if (fused) {
+      RUN_DP(9, true);
+    } else {
+      RUN_DP(9, false);
+    }
+  } else {
+    if (fused) {
+      RUN_DP(10, true);
+    } else {
+      RUN_DP(10, false);
+    }
+  }
+#undef RUN_DP
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+
 static bool expert_gemm_enabled() {
   const char* v = std::getenv("PASCAL_GGUF_EXPERT_GEMM");
   return v != nullptr && std::string(v) == "1";
@@ -2063,6 +2327,10 @@ void mmvq_f32_tiled(const at::Tensor& raw, int64_t qtype, int64_t expert_stride,
   }
   if (n_experts <= 0 || tok_idx.numel() == 0) return;
   const at::cuda::CUDAGuard guard(raw.device());
+  if (act == 0 &&
+      try_expert_dp4a(raw, qtype, expert_stride, off_a, off_b, fused, x, nrows,
+                      tok_idx, tok_start, y, slots, rb))
+    return;
   if (act == 0 && (qtype == 9 || qtype == 10) && expert_gemm_enabled() &&
       k % 32 == 0 && tok_idx.numel() >= 24 * std::max<int64_t>(n_experts, 1)) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(raw.data_ptr());

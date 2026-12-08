@@ -88,6 +88,21 @@ Teacher-forced log-probabilities on three prompts (392, 399 and 2,999 positions)
 reference. Speculative (MTP) decoding is as close to the reference as plain decoding. All expert kernels of this path are
 bit-identical to each other.
 
+## DP4A expert kernel (prefill)
+
+Experimental, off by default: `PASCAL_GGUF_EXPERT_DP4A=1`. The routed experts stored in Q4_K or Q5_K take int8
+activations (rounded per 32 values, as llama.cpp does) and multiply with DP4A. It applies on Pascal (sm_61) to calls
+of 64 tokens or more, so prompt processing; decode keeps FP32 activations. Q6_K experts and the dense layers are not
+covered. Measured on two P40s:
+
+* **Speed:** prefill 1,264 against 927 tokens/s on a 32k prompt (+36%); decode unchanged. For the expert kernel alone,
+  about 3x at 512-token chunks.
+* **Accuracy:** against llama.cpp with exact arithmetic on three prompts, mean absolute log-probability difference
+  0.128 / 0.084 / 0.094 (without: 0.158 / 0.083 / 0.088). On 40k- and 130k-token documents the loss rose by about 0.1%,
+  and the same planted facts were recalled.
+* Outputs are no longer independent of how tokens are batched: a token computed in a call under 64 tokens has exact
+  activations. In the prefix-cache check, cached and uncached requests still matched exactly.
+
 ## 8-bit KV cache
 
 Experimental, off by default: `--kv-cache-dtype int8_per_token_head` stores keys and values as int8 with one FP32 scale
