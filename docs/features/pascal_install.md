@@ -36,7 +36,8 @@ uv pip install --reinstall-package triton ./triton-3.7.1-cp312-cp312-linux_x86_6
 uv pip install -r requirements/pascal.txt --torch-backend cu126
 grep -v '^torch' requirements/build/cuda.txt > /tmp/build_reqs.txt && uv pip install -r /tmp/build_reqs.txt
 # 4. build: list 6.1 (not 6.1+PTX) for Pascal; add the other cards' architectures if the host mixes cards ("6.1;8.6")
-TORCH_CUDA_ARCH_LIST="6.1" MAX_JOBS=8 uv pip install --no-build-isolation --no-deps .
+# SETUPTOOLS_SCM_PRETEND_VERSION: the version cannot be read from this fork's release tags (see the notes below)
+SETUPTOOLS_SCM_PRETEND_VERSION=0.32.0 TORCH_CUDA_ARCH_LIST="6.1" MAX_JOBS=8 uv pip install --no-build-isolation --no-deps .
 # 5. check that the installed Triton is the patched build
 python -m vllm.utils.pascal_triton
 ```
@@ -51,6 +52,9 @@ use for the card they run on (cached under `~/.cache`), whatever the architectur
 
 ## Notes
 
+* Without `SETUPTOOLS_SCM_PRETEND_VERSION=0.32.0` the build in step 4 stops with
+  `ValueError: Can't parse version from tag 'v0.32.0-pascal.3'`: the version detector does not accept the `-pascal.N`
+  suffix of this fork's release tags. Set the variable for every build or reinstall from a clone that has these tags.
 * Builds that target 6.x leave out FlashAttention 2/3 (they cannot be compiled for 6.x); newer cards in such a build use
   another attention backend.
 * Tested architecture lists: `"6.1"` and `"6.1;8.6"`.
