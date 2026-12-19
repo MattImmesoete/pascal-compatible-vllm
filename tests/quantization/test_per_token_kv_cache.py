@@ -723,3 +723,25 @@ def test_triton_unified_attention_per_token_head_scale(
     else:
         atol, rtol = 5e-2, 5e-2
     torch.testing.assert_close(output_q, output_ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs a CUDA device")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("d", [16, 64, 128])
+def test_fast_hadamard_transform_matches_butterfly(dtype, d):
+    """Every GPU tier (including the fp32 matrix product used below compute
+    capability 7.0) agrees with the plain butterfly."""
+    from vllm.v1.attention.ops.int4_per_token_head import fast_hadamard_transform
+
+    set_random_seed(0)
+    x = torch.randn(37, 2, d, device="cuda", dtype=dtype)
+    expected = x.float().cpu()
+    h = 1
+    while h < d:
+        xv = expected.view(*expected.shape[:-1], d // (2 * h), 2, h)
+        expected = torch.stack(
+            [xv[..., 0, :] + xv[..., 1, :], xv[..., 0, :] - xv[..., 1, :]], dim=-2
+        ).reshape(expected.shape)
+        h <<= 1
+    out = fast_hadamard_transform(x).float().cpu()
+    torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2 * d**0.5)

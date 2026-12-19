@@ -1077,8 +1077,9 @@ def fast_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
 
     H_d × x where H_d × H_d = d × I.  Last dim must be a power of 2.
 
-    Three-tier dispatch:
+    Dispatch:
       1. Hadacore CUDA Tensor Core kernel (sm_80+).
+      1b. fp32 matrix product (CUDA below compute capability 7.0).
       2. Triton MMA matmul kernel (CUDA fallback + ROCm MFMA/WMMA path).
       3. PyTorch butterfly (CPU and any GPU/dtype combo Triton can't take).
     """
@@ -1101,6 +1102,19 @@ def fast_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
         x_bf16 = x.contiguous().to(torch.bfloat16)
         y_bf16 = ops.hadacore_transform(x_bf16, inplace=True)
         return y_bf16.to(orig_dtype) * rescale
+
+    # Tier 1b — an fp32 matrix product on GPUs below compute capability 7.0
+    # (Pascal): their fp16 rate is a fraction of fp32 and the 48 KiB of shared
+    # memory per block cannot hold the Triton kernel's D x D matrix and tiles.
+    if (
+        x.is_cuda
+        and torch.version.hip is None
+        and not current_platform.has_device_capability(70)
+        and _TRITON_HADAMARD_MIN_D <= d <= _TRITON_HADAMARD_MAX_D
+        and x.dtype in (torch.float16, torch.float32)
+    ):
+        h = _get_hadamard_matrix(d, torch.float32, x.device)
+        return (x.reshape(-1, d).float() @ h).to(x.dtype).reshape(x.shape)
 
     # Tier 2 — Triton MMA kernel (covers ROCm via MFMA/WMMA codegen, and
     # also CUDA when hadacore is unavailable).
