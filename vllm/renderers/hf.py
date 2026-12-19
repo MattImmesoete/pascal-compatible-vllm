@@ -320,7 +320,35 @@ def resolve_chat_template(
     return chat_template
 
 
+def _is_int_const(node: jinja2.nodes.Node) -> bool:
+    if isinstance(node, jinja2.nodes.Neg):  # a negative index parses as `-` `1`
+        node = node.node
+    return isinstance(node, jinja2.nodes.Const) and isinstance(node.value, int)
+
+
 def _is_var_access(node: jinja2.nodes.Node, varname: str) -> bool:
+    # Besides plain variables, `varname` can name
+    # * a namespace attribute, "ns.attr", as in `{% set ns.rest = messages %}`;
+    # * one element of a list variable, "messages[]", as in `messages[0]`.
+    if varname.endswith("[]"):
+        return (
+            isinstance(node, jinja2.nodes.Getitem)
+            and _is_int_const(node.arg)
+            and _is_var_access(node.node, varname[:-2])
+        )
+
+    if "." in varname:
+        ns_name, _, attr = varname.partition(".")
+        if isinstance(node, jinja2.nodes.Getattr):
+            return _is_var_access(node.node, ns_name) and node.attr == attr
+        if isinstance(node, jinja2.nodes.Getitem):
+            return (
+                _is_var_access(node.node, ns_name)
+                and isinstance(node.arg, jinja2.nodes.Const)
+                and node.arg.value == attr
+            )
+        return False
+
     if isinstance(node, jinja2.nodes.Name):
         return node.ctx == "load" and node.name == varname
 
@@ -374,13 +402,31 @@ def _iter_nodes_assign_var_or_elems(root: jinja2.nodes.Node, varname: str):
             lhs = assign_ast.target
             rhs = assign_ast.node
 
+            targets: list[str] = []
             if _is_var_or_elems_access(rhs, related_varname):
-                assert isinstance(lhs, jinja2.nodes.Name)
-                yield assign_ast, lhs.name
+                if isinstance(lhs, jinja2.nodes.Name):
+                    targets.append(lhs.name)
+                elif isinstance(lhs, jinja2.nodes.NSRef):  # {% set ns.attr = ... %}
+                    targets.append(f"{lhs.name}.{lhs.attr}")
+                # Tuple targets cannot be followed.
+            elif (
+                isinstance(lhs, jinja2.nodes.Name)
+                and isinstance(rhs, jinja2.nodes.Call)
+                and isinstance(rhs.node, jinja2.nodes.Name)
+                and rhs.node.name == "namespace"
+            ):  # {% set ns = namespace(attr=messages) %}
+                targets.extend(
+                    f"{lhs.name}.{kw.key}"
+                    for kw in rhs.kwargs
+                    if _is_var_or_elems_access(kw.value, related_varname)
+                )
+
+            for target in targets:
+                yield assign_ast, target
 
                 # Avoid infinite looping for self-assignment
-                if lhs.name != related_varname:
-                    related_varnames.append(lhs.name)
+                if target != related_varname:
+                    related_varnames.append(target)
 
 
 # NOTE: The proper way to handle this is to build a CFG so that we can handle
@@ -389,6 +435,9 @@ def _iter_nodes_assign_messages_item(root: jinja2.nodes.Node):
     messages_varnames = [
         varname for _, varname in _iter_nodes_assign_var_or_elems(root, "messages")
     ]
+    # `messages[0]` is a message as well, without a variable to name it.
+    for varname in messages_varnames:
+        yield root, f"{varname}[]"
 
     # Search for {%- for message in messages -%} loops
     for loop_ast in root.find_all(jinja2.nodes.For):
@@ -397,8 +446,8 @@ def _iter_nodes_assign_messages_item(root: jinja2.nodes.Node):
 
         for varname in messages_varnames:
             if _is_var_or_elems_access(loop_iter, varname):
-                assert isinstance(loop_target, jinja2.nodes.Name)
-                yield loop_ast, loop_target.name
+                if isinstance(loop_target, jinja2.nodes.Name):
+                    yield loop_ast, loop_target.name
                 break
 
 

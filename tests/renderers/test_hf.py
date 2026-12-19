@@ -14,6 +14,7 @@ from vllm.renderers.hf import (
     _detect_content_format,
     _detect_developer_role_support,
     _get_hf_base_chat_template_params,
+    _iter_nodes_assign_content_item,
     _template_error_reason,
     _try_extract_ast,
     resolve_chat_template,
@@ -415,11 +416,82 @@ def test_resolve_chat_template_kwargs_with_template_name():
             """,
             "string",
         ),
+        # Messages reached through a namespace attribute.
+        (
+            """
+            {% macro render(content) %}
+              {% for part in content %}{{ part['type'] }}{% endfor %}
+            {% endmacro %}
+            {% set ns = namespace(rest=messages) %}
+            {% set ns.rest = messages[1:] %}
+            {% for message in ns.rest %}{{ render(message['content']) }}{% endfor %}
+            """,
+            "openai",
+        ),
+        (
+            """
+            {% macro render(content) %}
+              {% for part in content %}{{ part['type'] }}{% endfor %}
+            {% endmacro %}
+            {% set ns = namespace(first=none) %}
+            {% set ns.first = messages[0] %}
+            {{ render(ns.first['content']) }}
+            """,
+            "string",  # a single message held in a namespace is not followed
+        ),
+        # A single message picked by index.
+        (
+            """
+            {% macro render(content) %}
+              {% for part in content %}{{ part['type'] }}{% endfor %}
+            {% endmacro %}
+            {{ render(messages[0]['content']) }}
+            """,
+            "openai",
+        ),
+        (
+            """
+            {% for part in messages[-1]['content'] %}{{ part['type'] }}{% endfor %}
+            """,
+            "openai",
+        ),
+        (
+            """
+            {{ messages[0]['content'] }}
+            {% for part in some_other_list %}{{ part }}{% endfor %}
+            """,
+            "string",
+        ),
+        # Namespace-attribute and tuple targets cannot always be followed; they
+        # must not abort the detection.
+        (
+            """
+            {% set ns = namespace(rest=messages) %}
+            {% set ns.rest = messages[1:] %}
+            {% for message in ns.rest %}{{ message['content'] }}{% endfor %}
+            """,
+            "string",
+        ),
     ],
 )
 def test_detect_content_format(chat_template, expected_format):
     """Detect content format when content is passed through a macro."""
     assert _detect_content_format(chat_template, default="string") == expected_format
+
+
+@pytest.mark.parametrize(
+    "chat_template",
+    [
+        "{% set ns = namespace(rest=messages) %}{% set ns.rest = messages[1:] %}",
+        "{% for index, message in messages %}{{ message['content'] }}{% endfor %}",
+        "{% set first, rest = messages %}{% for m in rest %}{{ m }}{% endfor %}",
+    ],
+)
+def test_content_item_search_skips_untrackable_targets(chat_template):
+    """Assignment and loop targets that are not plain names are ignored."""
+    ast = _try_extract_ast(chat_template)
+    assert ast is not None
+    assert list(_iter_nodes_assign_content_item(ast)) == []
 
 
 # NOTE: Qwen2-Audio default chat template is specially defined inside
