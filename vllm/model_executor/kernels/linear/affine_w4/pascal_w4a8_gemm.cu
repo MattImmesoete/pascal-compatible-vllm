@@ -108,6 +108,82 @@ __global__ void quant_act_kernel(const scalar_t* __restrict__ x,
   }
 }
 
+// Single-pass variant for fp16 rows of up to 8 * 256 * NV columns: each thread
+// keeps its NV 8-column vectors in registers, so the row is read from memory
+// once.
+template <int NV>
+__global__ void __launch_bounds__(256)
+    quant_act_fp16_kernel(const __half* __restrict__ x, int8_t* __restrict__ q,
+                          float* __restrict__ scale_out, int* __restrict__ sums,
+                          int K, int group_blocks) {
+  const int row = blockIdx.x;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)row * K);
+  const int nblk = K / 8;
+  float v[NV][8];
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < NV; i++) {
+    const int b = threadIdx.x + i * 256;
+    uint4 a = make_uint4(0, 0, 0, 0);
+    if (b < nblk) a = __ldg(xr + b);
+    const __half2* h = reinterpret_cast<const __half2*>(&a);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const float2 f = __half22float2(h[j]);
+      v[i][2 * j] = f.x;
+      v[i][2 * j + 1] = f.y;
+      amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  __shared__ float warp_max[8];
+  __shared__ float s_scale;
+  if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = amax;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float m = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; w++) m = fmaxf(m, warp_max[w]);
+    float s = fmaxf(m / 127.f, 5.9604644775390625e-08f);
+    s = __half2float(__float2half_rn(s));
+    s_scale = s;
+    scale_out[row] = s;
+  }
+  __syncthreads();
+  const float inv = s_scale;
+  const int ngroups = nblk / group_blocks;
+#pragma unroll
+  for (int i = 0; i < NV; i++) {
+    const int b = threadIdx.x + i * 256;
+    int qv[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      int qi = 0;
+      if (b < nblk) {
+        const float t = rintf(v[i][j] / inv);
+        qi = static_cast<int>(fminf(fmaxf(t, -127.f), 127.f));
+      }
+      qv[j] = qi;
+    }
+    if (b < nblk) {
+      const unsigned even = (qv[0] & 0xFF) | ((qv[2] & 0xFF) << 8) |
+                            ((qv[4] & 0xFF) << 16) |
+                            ((unsigned)(qv[6] & 0xFF) << 24);
+      const unsigned odd = (qv[1] & 0xFF) | ((qv[3] & 0xFF) << 8) |
+                           ((qv[5] & 0xFF) << 16) |
+                           ((unsigned)(qv[7] & 0xFF) << 24);
+      reinterpret_cast<uint2*>(q + (size_t)row * K)[b] = make_uint2(even, odd);
+    }
+    int sm = qv[0] + qv[1] + qv[2] + qv[3] + qv[4] + qv[5] + qv[6] + qv[7];
+    for (int o = 1; o < group_blocks; o <<= 1)
+      sm += __shfl_xor_sync(0xffffffffu, sm, o);
+    if (b < nblk && (b % group_blocks) == 0)
+      sums[(size_t)row * ngroups + b / group_blocks] = sm;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // One 32-column chunk: exact int32 dot of the activation chunk (two int4 =
 // 32 int8, permuted) against the unpacked nibbles of one int4 of weights.
@@ -774,6 +850,56 @@ std::vector<torch::Tensor> quant_act(torch::Tensor x, int64_t group_size) {
   auto sums =
       torch::empty({M, K / group_size}, x.options().dtype(torch::kInt32));
   if (M == 0) return {q, scale, sums};
+  if (x.scalar_type() == at::kHalf && K % 8 == 0 && K <= 8 * 256 * 12) {
+    const int nv = (K / 8 + 255) / 256;
+    const __half* xp = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
+#define QUANT_FP16(NV_)                                      \
+  quant_act_fp16_kernel<NV_>                                 \
+      <<<M, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(    \
+          xp, q.data_ptr<int8_t>(), scale.data_ptr<float>(), \
+          sums.data_ptr<int>(), (int)K, (int)(group_size / 8))
+    switch (nv) {
+      case 1:
+        QUANT_FP16(1);
+        break;
+      case 2:
+        QUANT_FP16(2);
+        break;
+      case 3:
+        QUANT_FP16(3);
+        break;
+      case 4:
+        QUANT_FP16(4);
+        break;
+      case 5:
+        QUANT_FP16(5);
+        break;
+      case 6:
+        QUANT_FP16(6);
+        break;
+      case 7:
+        QUANT_FP16(7);
+        break;
+      case 8:
+        QUANT_FP16(8);
+        break;
+      case 9:
+        QUANT_FP16(9);
+        break;
+      case 10:
+        QUANT_FP16(10);
+        break;
+      case 11:
+        QUANT_FP16(11);
+        break;
+      default:
+        QUANT_FP16(12);
+        break;
+    }
+#undef QUANT_FP16
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {q, scale, sums};
+  }
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::kHalf, at::kBFloat16, x.scalar_type(), "quant_act", [&] {
         quant_act_kernel<scalar_t>
