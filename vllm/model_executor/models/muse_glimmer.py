@@ -55,6 +55,12 @@ from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
+from vllm.model_executor.layers.fp32_rms_norm import (
+    fp32_add_rms_norm,
+    fp32_add_rms_norm2,
+    fp32_head_rms_norm_,
+    fp32_rms_norm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -573,6 +579,13 @@ class MuseGlimmerRMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda:
+            return fp32_rms_norm(
+                hidden_states,
+                self.weight if self.with_scale else None,
+                self.eps,
+                float(self.weight_offset),
+            )
         out = self._norm(hidden_states.float())
         if self.with_scale:
             out = out * (self.weight.float() + self.weight_offset)
@@ -1219,8 +1232,18 @@ class MuseGlimmerAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if self.use_qk_norm:
-            # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
+        if self.use_qk_norm and qkv.is_cuda:
+            # QK-norm over head_dim, fp32, applied BEFORE RoPE, then the query
+            # pre-scale: one in-place kernel over the q and k heads of qkv.
+            fp32_head_rms_norm_(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.qk_norm.eps,
+                self.scale_query_by,
+            )
+        elif self.use_qk_norm:
             q = q.reshape(-1, self.head_dim)
             q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
             k = k.reshape(-1, self.head_dim)
@@ -1289,6 +1312,28 @@ class MuseGlimmerDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if hidden_states.is_cuda:
+            # post-attention norm, residual add and pre-feedforward norm in one pass
+            residual, hidden_states = fp32_add_rms_norm2(
+                hidden_states,
+                self.post_attention_layernorm.weight,
+                residual,
+                self.post_attention_layernorm.eps,
+                float(self.post_attention_layernorm.weight_offset),
+                self.pre_feedforward_layernorm.weight,
+                self.pre_feedforward_layernorm.eps,
+                float(self.pre_feedforward_layernorm.weight_offset),
+            )
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = fp32_add_rms_norm(
+                hidden_states,
+                self.post_feedforward_layernorm.weight,
+                residual,
+                self.post_feedforward_layernorm.eps,
+                float(self.post_feedforward_layernorm.weight_offset),
+            )
+            return hidden_states, residual
+
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = residual + hidden_states
 
