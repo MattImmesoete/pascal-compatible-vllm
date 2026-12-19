@@ -67,6 +67,10 @@ def _add_global_draft_layer_exclusions(
     """Add runtime layer aliases for checkpoint-local quant exclusions."""
     if quant_config is None or start_layer_id == 0:
         return
+    # Methods that select layers by what the checkpoint stores (rather than by an
+    # exclusion list) learn the offset through this hook.
+    if hasattr(quant_config, "add_global_layer_offset"):
+        quant_config.add_global_layer_offset(start_layer_id, num_hidden_layers)
     exclusions = getattr(quant_config, "exclude_modules", None)
     if not isinstance(exclusions, list):
         return
@@ -458,9 +462,13 @@ class DFlashQwen3Model(nn.Module):
 
         current_vllm_config = get_current_vllm_config()
 
+        # The quant config lets a method that stores embeddings in a compact form
+        # keep this table small: it is usually replaced by the target's table
+        # right after loading, but it exists first, next to the target weights.
         self.embed_tokens = VocabParallelEmbedding(
             self.config.vocab_size,
             self.config.hidden_size,
+            quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
@@ -790,11 +798,7 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self.lm_head = ParallelLMHead(
             self.config.draft_vocab_size,
             self.config.hidden_size,
-            quant_config=(
-                get_draft_quant_config(vllm_config)
-                if getattr(self.config, "has_own_lm_head", False)
-                else None
-            ),
+            quant_config=get_draft_quant_config(vllm_config),
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(

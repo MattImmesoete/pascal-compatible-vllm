@@ -701,6 +701,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     vision-less checkpoints run as a text-only model. Speculative decoding uses the
     `meta-models/Muse-Glimmer-30B-assistant` checkpoint, which vLLM serves through
     its [DFlash](../features/speculative_decoding/README.md) path.
+    The quantization-aware-trained INT4 checkpoints (`meta-models/Muse-Glimmer-1.5-30B-INT4`
+    and its `-assistant` drafter) load through
+    [`fractional_q4`](../features/quantization/fractional_q4.md); on Pascal GPUs see
+    [Muse Glimmer on Pascal](../features/pascal_muse_glimmer.md).
 
 !!! note
     Both Nemotron Nano architecture names map to the same vLLM implementation.

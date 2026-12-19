@@ -2,7 +2,8 @@
 
 These steps build this fork for NVIDIA **Pascal** cards (Tesla P40, GTX 10-series, Titan Xp), alone or together with
 newer cards. They were run end to end on a fresh clone and a fresh virtual environment (Ubuntu, Python 3.12, CUDA 12.4
-toolkit). Model-specific launch notes: [Qwen4 on Pascal](pascal_gguf_qwen4.md), [ERNIE 5.5 on Pascal](pascal_gguf_ernie55.md).
+toolkit). Model-specific launch notes: [Qwen4 on Pascal](pascal_gguf_qwen4.md), [ERNIE 5.5 on Pascal](pascal_gguf_ernie55.md),
+[Muse Glimmer on Pascal](pascal_muse_glimmer.md).
 
 ## Why the steps differ from upstream
 

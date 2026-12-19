@@ -63,6 +63,9 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.fractional_q4 import (
+    dequantize_packed_weights,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -1310,6 +1313,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
         # MuseGlimmer normalizes token embeddings with a weightless RMSNorm instead of
         # Gemma's sqrt(hidden_size) multiplier.
@@ -1654,6 +1659,11 @@ class MuseGlimmerForCausalLM(
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # The language model runs from its packed weights (see the quantization
+        # method); the vision tower is dense, so its packed tensors are expanded.
+        weights = dequantize_packed_weights(
+            weights, prefixes=("model.vision_tower.", "vision_tower.")
+        )
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 

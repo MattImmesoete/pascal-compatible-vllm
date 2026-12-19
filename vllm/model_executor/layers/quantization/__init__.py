@@ -31,6 +31,7 @@ QuantizationMethods = Literal[
     "experts_int8",
     "experts_int8_pascal",
     "pascal_gguf",
+    "fractional_q4",
     "quark",
     "moe_wna16",
     "torchao",
@@ -142,6 +143,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .fbgemm_fp8 import FBGEMMFp8Config
     from .fp8 import Fp8Config
     from .fp_quant import FPQuantConfig
+    from .fractional_q4 import FractionalQ4Config
     from .humming import HummingConfig
     from .inc import INCConfig
     from .modelopt import (
@@ -161,6 +163,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "auto_awq": AutoAWQConfig,
         "fp8": Fp8Config,
         "fbgemm_fp8": FBGEMMFp8Config,
+        "fractional_q4": FractionalQ4Config,
         "fp_quant": FPQuantConfig,
         "modelopt": ModelOptFp8Config,
         "modelopt_fp4": ModelOptNvFp4Config,
