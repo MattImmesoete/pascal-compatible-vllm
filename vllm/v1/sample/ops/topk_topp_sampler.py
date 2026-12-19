@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib.util
+
 import torch
 import torch.nn as nn
 
@@ -83,8 +85,8 @@ def flashinfer_sampler_supported() -> bool:
     JIT-compile for the current GPU/CUDA toolchain. Raises ``RuntimeError`` if
     the user explicitly opted in via the env var but FlashInfer is unavailable.
 
-    Assumes flashinfer is installed, as guaranteed by ``requirements/cuda.txt``;
-    otherwise importing the FlashInfer backend below raises ``ImportError``.
+    FlashInfer is optional: builds that cannot install it (for example the Pascal
+    ones, see ``requirements/pascal.txt``) fall back to the native sampler.
 
     Note: callers must additionally ensure ``logprobs_mode`` doesn't require
     post-top-k/top-p logits/logprobs for any request whose logprobs will be
@@ -98,27 +100,30 @@ def flashinfer_sampler_supported() -> bool:
             "VLLM_USE_FLASHINFER_SAMPLER=0."
         )
         return False
-    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
-
     capability = current_platform.get_device_capability()
     assert capability is not None
     unsupported_reason: str | None = None
-    if not FlashInferBackend.supports_compute_capability(capability):
-        unsupported_reason = (
-            f"unsupported compute capability {capability.as_version_str()}"
-        )
-    elif (
-        num_sms := current_platform.num_compute_units(
-            torch.accelerator.current_device_index()
-        )
-    ) <= 16:
-        # FlashInfer 0.7+ rejects multi-CTA top-k masking on <=16 SMs because
-        # its cross-CTA software barrier cannot guarantee forward progress.
-        unsupported_reason = (
-            f"top-k masking requires more than 16 SMs; device has {num_sms}"
-        )
+    if importlib.util.find_spec("flashinfer") is None:
+        unsupported_reason = "FlashInfer is not installed"
     else:
-        unsupported_reason = _flashinfer_jit_unsupported_reason(capability)
+        from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+        if not FlashInferBackend.supports_compute_capability(capability):
+            unsupported_reason = (
+                f"unsupported compute capability {capability.as_version_str()}"
+            )
+        elif (
+            num_sms := current_platform.num_compute_units(
+                torch.accelerator.current_device_index()
+            )
+        ) <= 16:
+            # FlashInfer 0.7+ rejects multi-CTA top-k masking on <=16 SMs because
+            # its cross-CTA software barrier cannot guarantee forward progress.
+            unsupported_reason = (
+                f"top-k masking requires more than 16 SMs; device has {num_sms}"
+            )
+        else:
+            unsupported_reason = _flashinfer_jit_unsupported_reason(capability)
 
     if unsupported_reason is None:
         logger.info_once("Using FlashInfer for top-p & top-k sampling.", scope="global")
