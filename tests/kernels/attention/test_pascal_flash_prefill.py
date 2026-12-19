@@ -20,10 +20,23 @@ pytestmark = pytest.mark.skipif(
     reason="the SIMT prefill kernel targets compute capability 6.1 up to 8.0",
 )
 
-BLOCK = 16
+BLOCK = 16  # tokens per cache block; the tests below also run with 64
 
 
-def make_case(seq_specs, kv_heads, g, d, quant, seed=0, padded=False):
+def quantize_int4(x):
+    """The int4-per-token-head format: nibble pairs, scale word with the zero point."""
+    lo, hi = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
+    scale = ((hi - lo) / 15.0).clamp_min(1e-6)
+    zp = torch.round(-lo / scale).clamp(0, 15)
+    q = torch.round(x / scale + zp).clamp(0, 15).to(torch.uint8)
+    packed = q[..., 0::2] | (q[..., 1::2] << 4)
+    bits = (scale.squeeze(-1).view(torch.int32) & -16) | zp.squeeze(-1).to(torch.int32)
+    scale_trunc = (bits & -16).view(torch.float32)[..., None]
+    deq = (q.float() - zp) * scale_trunc
+    return packed, bits.view(torch.float32), deq
+
+
+def make_case(seq_specs, kv_heads, g, d, quant, seed=0, padded=False, int4=False):
     torch.manual_seed(seed)
     dev = "cuda"
     q_lens = [s[0] for s in seq_specs]
@@ -41,7 +54,10 @@ def make_case(seq_specs, kv_heads, g, d, quant, seed=0, padded=False):
     q = torch.randn(sum(q_lens), kv_heads * g, d, device=dev).half()
     kf = torch.randn(nblocks, BLOCK, kv_heads, d, device=dev)
     vf = torch.randn(nblocks, BLOCK, kv_heads, d, device=dev)
-    if quant:
+    if int4:
+        k, ks, k_deq = quantize_int4(kf)
+        v, vs, v_deq = quantize_int4(vf)
+    elif quant:
         ks = kf.abs().amax(-1).clamp_min(1e-3) / 127
         vs = vf.abs().amax(-1).clamp_min(1e-3) / 127
         k = torch.round(kf / ks[..., None]).clamp(-127, 127).to(torch.int8)
@@ -161,3 +177,35 @@ def test_support_check_is_conservative():
         assert not flash_prefill_supported(q, k, k, **{**base, key: bad})
     assert not flash_prefill_supported(q.float(), k.float(), k.float(), **base)
     assert not flash_prefill_supported(q, k.to(torch.int8), k.to(torch.int8), **base)
+
+
+@pytest.mark.parametrize("window", [0, 48])
+@pytest.mark.parametrize("g", [8, 16])
+def test_int4_cache_matches_reference(window, g):
+    specs = [(37, 0), (5, 100), (64, 300), (130, 0)]
+    q, k, v, ks, vs, kd, vd, table, cu, seqlens, q_lens, seq_lens = make_case(
+        specs, 2, g, 128, True, int4=True
+    )
+    out = torch.empty_like(q)
+    scale = 128**-0.5
+    w = (window - 1 if window else -1, 0)
+    flash_prefill(q, k, v, out, cu, seqlens, scale, w, table, ks, vs)
+    ref = reference(q, kd, vd, table, q_lens, seq_lens, g, window, scale)
+    torch.testing.assert_close(out.float(), ref, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("block", [32, 64])
+@pytest.mark.parametrize("int4", [False, True])
+def test_other_block_sizes(monkeypatch, block, int4):
+    """Models mixing layer types can get larger cache blocks (page-size unification)."""
+    import tests.kernels.attention.test_pascal_flash_prefill as me
+
+    monkeypatch.setattr(me, "BLOCK", block)
+    specs = [(37, 0), (5, 100), (64, 300)]
+    q, k, v, ks, vs, kd, vd, table, cu, seqlens, q_lens, seq_lens = me.make_case(
+        specs, 2, 16, 128, int4, int4=int4
+    )
+    out = torch.empty_like(q)
+    flash_prefill(q, k, v, out, cu, seqlens, 128**-0.5, (-1, 0), table, ks, vs)
+    ref = me.reference(q, kd, vd, table, q_lens, seq_lens, 16, 0, 128**-0.5)
+    torch.testing.assert_close(out.float(), ref, rtol=2e-3, atol=2e-3)

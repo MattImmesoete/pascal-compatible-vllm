@@ -42,16 +42,23 @@ struct Params {
   const int* seq_lens;
   __half* out;
   float scale;  // softmax scale * log2(e)
-  int num_seqs, bt_stride, window;
+  int num_seqs, bt_stride, window,
+      block_shift;  // cache block size = 1 << block_shift
   int64_t q_s0, q_s1, o_s0, o_s1;
   int64_t sk0, sk1, sk2, sv0, sv1, sv2;
   int64_t ks_blk, ks_slot, ks_head, vs_blk, vs_slot, vs_head;
 };
 
-template <typename T>
-__device__ __forceinline__ void load16(const T* p, float (&x)[16], float s) {
-  if constexpr (sizeof(T) == 2) {
-    const uint4* u = reinterpret_cast<const uint4*>(p);
+// 16 consecutive head dims of one cache row as floats.  MODE 0: fp16 rows;
+// MODE 1: int8 rows times the per-token scale s; MODE 2: int4 rows (two nibbles
+// per byte, even channel in the low one) as (nibble - zp) * s.  Rows of the
+// quantized caches are only 4-byte aligned.
+template <int MODE>
+__device__ __forceinline__ void load16(const void* base, int64_t row, int dc,
+                                       float (&x)[16], float s, float zp) {
+  if constexpr (MODE == 0) {
+    const uint4* u = reinterpret_cast<const uint4*>(
+        static_cast<const __half*>(base) + row + dc);
     uint4 a = __ldg(u), b = __ldg(u + 1);
     const __half2* h = reinterpret_cast<const __half2*>(&a);
     const __half2* g = reinterpret_cast<const __half2*>(&b);
@@ -64,9 +71,9 @@ __device__ __forceinline__ void load16(const T* p, float (&x)[16], float s) {
       x[8 + 2 * i] = f.x;
       x[8 + 2 * i + 1] = f.y;
     }
-  } else {
-    // int8 rows are only 4-byte aligned (the cache pads each head's row).
-    const int* u = reinterpret_cast<const int*>(p);
+  } else if constexpr (MODE == 1) {
+    const int* u = reinterpret_cast<const int*>(
+        static_cast<const signed char*>(base) + row + dc);
 #pragma unroll
     for (int w = 0; w < 4; w++) {
       const int a = __ldg(u + w);
@@ -74,10 +81,20 @@ __device__ __forceinline__ void load16(const T* p, float (&x)[16], float s) {
 #pragma unroll
       for (int i = 0; i < 4; i++) x[4 * w + i] = (float)c[i] * s;
     }
+  } else {
+    const unsigned* u = reinterpret_cast<const unsigned*>(
+        static_cast<const unsigned char*>(base) + row + dc / 2);
+#pragma unroll
+    for (int w = 0; w < 2; w++) {
+      const unsigned a = __ldg(u + w);
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        x[8 * w + i] = ((float)((a >> (4 * i)) & 0xF) - zp) * s;
+    }
   }
 }
 
-template <typename KV, int G>
+template <int MODE, int G>
 __global__ void __launch_bounds__(kThreads, 2) flash_prefill_kernel(Params p) {
   constexpr int BQ = kRows / G;
   __shared__ __align__(16) __half Qt[kD][kQtLd];
@@ -146,9 +163,7 @@ __global__ void __launch_bounds__(kThreads, 2) flash_prefill_kernel(Params p) {
     for (int e = 0; e < 8; e++) acc[i][e] = 0.f;
   }
 
-  const KV* kc = reinterpret_cast<const KV*>(p.k);
-  const KV* vc = reinterpret_cast<const KV*>(p.v);
-  constexpr bool kQuant = sizeof(KV) == 1;
+  constexpr bool kQuant = MODE != 0;
 
   for (int j = jlo; j < jhi; j++) {
     __syncthreads();  // previous tile's reads of the K/V buffer and Pt are done
@@ -163,20 +178,34 @@ __global__ void __launch_bounds__(kThreads, 2) flash_prefill_kernel(Params p) {
       int64_t phys = 0;
       int slot = 0;
       if (ok) {
-        phys = p.block_table[(int64_t)seq * p.bt_stride + (kpos >> 4)];
-        slot = kpos & 15;
+        phys =
+            p.block_table[(int64_t)seq * p.bt_stride + (kpos >> p.block_shift)];
+        slot = kpos & ((1 << p.block_shift) - 1);
       }
-      float ksc = 1.f, vsc = 1.f;
+      float ksc = 1.f, vsc = 1.f, kzp = 0.f, vzp = 0.f;
       if (ok && kQuant) {
-        ksc =
+        const float kraw =
             __ldg(p.ks + phys * p.ks_blk + slot * p.ks_slot + kvh * p.ks_head);
-        vsc =
+        const float vraw =
             __ldg(p.vs + phys * p.vs_blk + slot * p.vs_slot + kvh * p.vs_head);
+        if constexpr (MODE == 2) {
+          // The 4-bit zero point rides in the low mantissa bits of the scale.
+          const unsigned kb = __float_as_uint(kraw), vb = __float_as_uint(vraw);
+          ksc = __uint_as_float(kb & 0xFFFFFFF0u);
+          vsc = __uint_as_float(vb & 0xFFFFFFF0u);
+          kzp = (float)(kb & 0xF);
+          vzp = (float)(vb & 0xF);
+        } else {
+          ksc = kraw;
+          vsc = vraw;
+        }
       }
       float kx[16];
       if (ok) {
-        load16(kc + phys * p.sk0 + slot * p.sk1 + kvh * p.sk2 + dc, kx, ksc);
-        load16(vc + phys * p.sv0 + slot * p.sv1 + kvh * p.sv2 + dc, vx, vsc);
+        load16<MODE>(p.k, phys * p.sk0 + slot * p.sk1 + kvh * p.sk2, dc, kx,
+                     ksc, kzp);
+        load16<MODE>(p.v, phys * p.sv0 + slot * p.sv1 + kvh * p.sv2, dc, vx,
+                     vsc, vzp);
       } else {
 #pragma unroll
         for (int e = 0; e < 16; e++) kx[e] = vx[e] = 0.f;
@@ -284,10 +313,10 @@ __global__ void __launch_bounds__(kThreads, 2) flash_prefill_kernel(Params p) {
   }
 }
 
-template <typename KV, int G>
+template <int MODE, int G>
 void launch(const Params& p, int num_blocks, int kv_heads) {
   dim3 grid(num_blocks, kv_heads);
-  flash_prefill_kernel<KV, G>
+  flash_prefill_kernel<MODE, G>
       <<<grid, kThreads, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -302,10 +331,20 @@ void flash_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                    c10::optional<torch::Tensor> v_scale) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kHalf &&
               out.scalar_type() == torch::kHalf);
+  // Cache format: fp16, int8 (per-token-head scale) or packed int4 (head dim /
+  // 2 bytes).
+  const int mode = k.scalar_type() == torch::kHalf
+                       ? 0
+                       : (k.scalar_type() == torch::kInt8 ? 1 : 2);
   TORCH_CHECK(q.size(2) == kD && q.stride(2) == 1 && out.stride(2) == 1 &&
-                  k.stride(3) == 1 && v.stride(3) == 1,
-              "head size 128 with a contiguous head dimension");
-  TORCH_CHECK(v.size(1) == 16, "cache block size 16");
+                  k.stride(3) == 1 && v.stride(3) == 1 &&
+                  k.size(3) >= (mode == 2 ? kD / 2 : kD),
+              "head size 128 with a contiguous head dimension: q ", q.sizes(),
+              q.strides(), " out ", out.strides(), " k ", k.sizes(),
+              k.strides(), " v ", v.sizes(), v.strides());
+  const int64_t block_size = v.size(1);
+  TORCH_CHECK(block_size >= 1 && (block_size & (block_size - 1)) == 0,
+              "cache block size must be a power of two");
   const int num_seqs = seq_lens.numel();
   const int kv_heads = k.size(2), G = q.size(1) / kv_heads;
   const bool quant = k_scale.has_value();
@@ -322,6 +361,7 @@ void flash_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v,
   p.num_seqs = num_seqs;
   p.bt_stride = block_table.stride(0);
   p.window = (int)window;
+  p.block_shift = __builtin_ctzll(block_size);
   p.q_s0 = q.stride(0);
   p.q_s1 = q.stride(1);
   p.o_s0 = out.stride(0);
@@ -333,8 +373,7 @@ void flash_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v,
   p.sv1 = v.stride(1);
   p.sv2 = v.stride(2);
   if (quant) {
-    TORCH_CHECK(k.scalar_type() == torch::kInt8 &&
-                v.scalar_type() == torch::kInt8);
+    TORCH_CHECK(mode != 0 && v.scalar_type() == k.scalar_type());
     p.ks = k_scale->data_ptr<float>();
     p.vs = v_scale->data_ptr<float>();
     p.ks_blk = k_scale->stride(0);
@@ -344,24 +383,25 @@ void flash_prefill(torch::Tensor q, torch::Tensor k, torch::Tensor v,
     p.vs_slot = v_scale->stride(1);
     p.vs_head = v_scale->stride(2);
   } else {
-    TORCH_CHECK(k.scalar_type() == torch::kHalf &&
-                v.scalar_type() == torch::kHalf);
+    TORCH_CHECK(mode == 0 && v.scalar_type() == torch::kHalf);
   }
   const int bq = kRows / G;
   const int num_blocks = q.size(0) / bq + num_seqs;
-#define DISPATCH(G_)                               \
-  if (G == G_) {                                   \
-    if (quant)                                     \
-      launch<int8_t, G_>(p, num_blocks, kv_heads); \
-    else                                           \
-      launch<__half, G_>(p, num_blocks, kv_heads); \
-    return;                                        \
+#define DISPATCH(G_)                          \
+  if (G == G_) {                              \
+    if (mode == 0)                            \
+      launch<0, G_>(p, num_blocks, kv_heads); \
+    else if (mode == 1)                       \
+      launch<1, G_>(p, num_blocks, kv_heads); \
+    else                                      \
+      launch<2, G_>(p, num_blocks, kv_heads); \
+    return;                                   \
   }
   DISPATCH(4)
   DISPATCH(8)
   DISPATCH(16)
 #undef DISPATCH
-      TORCH_CHECK(false, "queries per KV head must be 4, 8 or 16");
+  TORCH_CHECK(false, "queries per KV head must be 4, 8 or 16");
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

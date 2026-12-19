@@ -1425,6 +1425,47 @@ def unified_attention(
             unified_attention_int4,
         )
 
+        # Pascal (exact sm_61, opt-in): the register-tiled CUDA kernel for prefill.
+        if _PASCAL_FLASH_PREFILL and max_seqlen_q > 1:
+            from vllm.v1.attention.ops.pascal_flash_prefill import (
+                flash_prefill_int4,
+                flash_prefill_supported,
+            )
+
+            if flash_prefill_supported(
+                q,
+                k,
+                v,
+                quant_int8=False,
+                quant_int4=True,
+                softcap=softcap,
+                sinks=sinks,
+                alibi_slopes=alibi_slopes,
+                qq_bias=qq_bias,
+                mm_prefix_range=mm_prefix_range,
+                rswa_prefix_lens=rswa_prefix_lens if rswa_window is not None else None,
+                chunk_lookback=chunk_lookback,
+                use_td=use_td,
+                use_causal=use_causal,
+                use_per_seq_causal=use_per_seq_causal,
+                output_scale=output_scale,
+                mm_prefix_clamp_sliding_window=mm_prefix_clamp_sliding_window,
+            ):
+                flash_prefill_int4(
+                    q,
+                    k,
+                    v,
+                    out,
+                    cu_seqlens_q,
+                    seqused_k,
+                    softmax_scale,
+                    window_size,
+                    block_table,
+                    k_scale_cache,
+                    v_scale_cache,
+                )
+                return
+
         if sinks is not None:
             assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
         unified_attention_int4(
