@@ -810,6 +810,8 @@ from vllm.utils.pascal_capability import (  # noqa: E402
 # apply. The integer override parses safely, so a malformed value can never
 # break this module's import on any GPU.
 _PASCAL_FP32_DOT = pascal_opt_in("PASCAL_ATTN_FP32_DOT")
+# PASCAL_ATTN_FLASH_PREFILL=1: the register-tiled CUDA prefill kernel.
+_PASCAL_FLASH_PREFILL = pascal_opt_in("PASCAL_ATTN_FLASH_PREFILL")
 _PASCAL_DECODE_TILE = pascal_int_override("PASCAL_ATTN_DECODE_TILE", 0)
 
 
@@ -1456,6 +1458,51 @@ def unified_attention(
 
     if sinks is not None:
         assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
+
+    # Pascal (exact sm_61, opt-in): lean flash-style prefill kernel for the plain
+    # causal / sliding-window case; everything else uses the general kernel below.
+    if _PASCAL_FLASH_PREFILL and max_seqlen_q > 1:
+        from vllm.v1.attention.ops.pascal_flash_prefill import (
+            flash_prefill,
+            flash_prefill_supported,
+        )
+
+        quant_int8 = kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
+        if kv_quant_mode in (
+            KVQuantMode.NONE,
+            KVQuantMode.INT8_PER_TOKEN_HEAD,
+        ) and flash_prefill_supported(
+            q,
+            k,
+            v,
+            quant_int8=quant_int8,
+            softcap=softcap,
+            sinks=sinks,
+            alibi_slopes=alibi_slopes,
+            qq_bias=qq_bias,
+            mm_prefix_range=mm_prefix_range,
+            rswa_prefix_lens=rswa_prefix_lens if rswa_window is not None else None,
+            chunk_lookback=chunk_lookback,
+            use_td=use_td,
+            use_causal=use_causal,
+            use_per_seq_causal=use_per_seq_causal,
+            output_scale=output_scale,
+            mm_prefix_clamp_sliding_window=mm_prefix_clamp_sliding_window,
+        ):
+            flash_prefill(
+                q,
+                k,
+                v,
+                out,
+                cu_seqlens_q,
+                seqused_k,
+                softmax_scale,
+                window_size,
+                block_table,
+                k_scale_cache if quant_int8 else None,
+                v_scale_cache if quant_int8 else None,
+            )
+            return
 
     use_per_token_head_scales = kv_quant_mode in (
         KVQuantMode.INT8_PER_TOKEN_HEAD,
