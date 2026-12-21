@@ -231,3 +231,40 @@ def test_nccl_p2p_default(monkeypatch, caps, pp, preset, expect):
     )
     entry._apply_nccl_defaults(EngineArgs(model="m", pipeline_parallel_size=pp))
     assert os.environ.get("NCCL_P2P_DISABLE") == expect
+
+
+def test_glimmer_uses_base_config_and_gguf_weights(tmp_path):
+    path = write_gguf(
+        str(tmp_path / "other-name.gguf"), {"general.architecture": "muse-glimmer"}, {}
+    )
+    args = EngineArgs(model=path, tokenizer=TOKENIZER, tensor_parallel_size=2)
+    assert entry.resolve_gguf_reference(args)
+    assert args.model == args.tokenizer == TOKENIZER
+    assert args.model_weights == path
+    assert args.load_format == "pascal_gguf"
+    assert args.config_format == "auto"
+    assert args.hf_overrides["quantization_config"] == {
+        "quant_method": "pascal_gguf",
+        "gguf_path": path,
+    }
+    assert args.tensor_parallel_size == 2
+    assert args.language_model_only
+    assert not entry.resolve_gguf_reference(args)
+
+
+def test_glimmer_shard_and_rope_order():
+    import numpy as np
+    import torch
+
+    from vllm.model_executor.layers.quantization.pascal_gguf.glimmer import _neox, _raw
+
+    # Two heads in the second rank's row shard, two Q4_K blocks per row.
+    data = np.arange(16 * 288, dtype=np.uint8).reshape(16, 288)
+    t = SimpleNamespace(qtype="Q4_K", name="q", shape=(1, 1, 16, 512), raw=lambda: data)
+    rows = _raw(t, "cpu", 8, 8, 0, 512)
+    expected = torch.from_numpy(data[[8, 10, 9, 11, 12, 14, 13, 15]])
+    assert torch.equal(_neox(rows, 4), expected)
+    cols = _raw(t, "cpu", 0, 16, 256, 256)
+    assert torch.equal(cols, torch.from_numpy(data[:, 144:]))
+    with pytest.raises(ValueError, match="block partition"):
+        _raw(t, "cpu", 0, 16, 128, 256)

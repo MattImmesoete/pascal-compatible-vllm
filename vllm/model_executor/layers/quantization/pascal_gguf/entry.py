@@ -7,14 +7,10 @@
 
 This follows the convention of the out-of-tree ``vllm-gguf-plugin``: the weights come
 from the GGUF, and the tokenizer, chat template and ``generation_config.json`` from the
-base model given by ``--tokenizer`` (or ``--hf-config-path``). The model config itself is
-built from the GGUF metadata alone (the ``pascal_gguf`` config parser), because the base
-repository's ``config.json`` describes its own release format (FP8/MXFP4, bf16, other
-token ids), not the GGUF.
-
-Only architectures whose adapter can build a config are claimed here
-(:data:`CONFIG_FROM_GGUF`); any other ``.gguf`` path is left untouched for other loaders.
-Every setting below is a default: a value the user passed is never changed.
+base model given by ``--tokenizer`` (or ``--hf-config-path``). The streamed expert models build
+their config from GGUF metadata. Dense Muse Glimmer uses the matching HF
+architecture config and replaces its quantization settings with the GGUF path.
+Unknown architectures are left untouched for other loaders.
 """
 
 from __future__ import annotations
@@ -185,7 +181,7 @@ def resolve_gguf_reference(args: EngineArgs) -> bool:
 
     """
     arch = gguf_architecture(args.model)
-    if arch not in CONFIG_FROM_GGUF:
+    if arch != "muse-glimmer" and arch not in CONFIG_FROM_GGUF:
         return False
     gguf_path = os.path.abspath(str(args.model))
     source = args.hf_config_path or args.tokenizer
@@ -195,6 +191,26 @@ def resolve_gguf_reference(args: EngineArgs) -> bool:
             "(a Hugging Face repo id or a directory holding its tokenizer.json, chat "
             "template and generation_config.json)"
         )
+    if arch == "muse-glimmer":
+        if args.load_format not in ("auto", FORMAT) or args.config_format != "auto":
+            raise ValueError(
+                "Muse Glimmer GGUF needs automatic config and load formats"
+            )
+        if callable(args.hf_overrides) or args.model_weights:
+            raise ValueError("Use a single GGUF source with dictionary overrides")
+        args.load_format = FORMAT
+        args.model_weights = gguf_path
+        args.hf_overrides = {
+            **(args.hf_overrides or {}),
+            "quantization_config": {"quant_method": FORMAT, "gguf_path": gguf_path},
+        }
+        args.language_model_only = True
+        args.served_model_name = args.served_model_name or str(args.model)
+        args.tokenizer = args.tokenizer or source
+        args.model = source
+        args.hf_config_path = None
+        logger.info("Loading Muse Glimmer GGUF %s with HF config %s", gguf_path, source)
+        return True
     for name in ("load_format", "config_format"):
         value = getattr(args, name)
         if value == "auto":

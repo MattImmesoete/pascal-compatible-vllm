@@ -146,6 +146,9 @@ class PascalGgufConfig(QuantizationConfig):
         self.expert_cache_slots = parse_cache_slots(
             os.environ.get("PASCAL_GGUF_CACHE_SLOTS") or expert_cache_slots
         )
+        from .entry import gguf_architecture
+
+        self.is_glimmer = gguf_architecture(gguf_path) == "muse-glimmer"
         self.gguf_path = gguf_path
         self.workspace_experts = workspace_experts
         self.compute_dtype = compute_dtype
@@ -221,9 +224,16 @@ class PascalGgufConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
-        mark_streamed_gguf_in_use()
         from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+        if self.is_glimmer:
+            from .glimmer import CompactLinear
+
+            if isinstance(layer, (LinearBase, ParallelLMHead)):
+                return CompactLinear()
+            return None
+        mark_streamed_gguf_in_use()
 
         if isinstance(layer, ParallelLMHead):
             return self._lm_head_method(layer)

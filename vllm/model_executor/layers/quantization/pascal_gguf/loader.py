@@ -95,6 +95,11 @@ class PascalGgufModelLoader(BaseModelLoader):
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         qc = self._quant_config(model_config)
+        if qc.is_glimmer:
+            from .glimmer import load_glimmer
+
+            load_glimmer(model, qc.gguf_path, model_config.hf_text_config)
+            return
         rt = qc.runtime()
         arch = rt.arch
         text_cfg = arch.check_config(rt.model, model_config.hf_text_config)
