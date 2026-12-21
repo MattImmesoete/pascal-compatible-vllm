@@ -134,3 +134,38 @@ with the generic Triton kernel the same run was 40% slower.
   Decode attention still runs through Triton (3 ms of a 56 ms step).
 * The int4 cache is vLLM's per-token-head format (Hadamard-rotated, one scale and zero point per token and head), not
   Meta's group-32 format; with the window layers left in fp16 the perplexity matches the fp16 cache.
+
+## Tensor parallelism on two Pascal GPUs
+
+For two local sm_61 GPUs with slow or unreliable peer access, try the optional
+host-staged FP16 all-reduce. It applies across model architectures. Enable it
+on both ranks and keep vLLM custom all-reduces enabled. Leave
+`PASCAL_TP_HOST_REDUCE` unset to use the existing dispatch.
+
+```bash
+NCCL_P2P_DISABLE=1 PASCAL_TP_HOST_REDUCE=1 PASCAL_ATTN_FLASH_PREFILL=1 \
+  vllm serve /path/Muse-Glimmer-1.5-30B-INT4 --language-model-only -tp 2 \
+    --max-model-len 8192 --max-num-seqs 64 --max-num-batched-tokens 512 \
+    --kv-cache-dtype int4_per_token_head --kv-cache-dtype-skip-layers sliding_window \
+    --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'
+```
+
+Check the TP backend log for `PASCAL_HOST`. Each rank uses a CUDA copy engine
+to stage its input in shared host memory, copies the peer's contribution back
+and adds in FP32 with one FP16 output rounding. Two device barriers keep
+the slots safe across CUDA graph replays. The transport preserves FP16 input
+values. It handles nonempty FP16 tensors with a multiple of eight elements
+and at most 8 MiB per rank. Other tensors follow the existing fallback path.
+
+Use this option with a single ordered stream of TP collectives on each rank.
+Both processes need access to the same Linux `/dev/shm` and permission to pin
+16 MiB plus one 4 KiB page. A failure to allocate or register shared memory
+stops initialization. A lost peer trips a device trap after roughly 20 seconds
+at 1.5 GHz. Restart both workers after a device trap.
+
+On two P40s with PCIe 3.0 x16 and x8, 104 FP16 sums of 64 × 6656 elements
+took 43 ms through this backend and about 59 ms with the previous NCCL path.
+At 512 rows they took 324 ms and 497 ms respectively. Throughput depends on
+the host memory subsystem. Measure single-request latency separately when
+optimizing for interactive workloads. To run the GPU regression test, expose
+two sm_61 GPUs and run `python -m pytest tests/distributed/test_pascal_host_reduce.py`.

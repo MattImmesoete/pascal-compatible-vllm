@@ -1638,6 +1638,9 @@ package_data = {
         # torch.utils.cpp_extension.load (see the pascal_* loader modules);
         # they must ship in wheels and sdists. When a new .cu is added under
         # vllm/, extend these globs or the JIT-loader will fail to find it.
+        "distributed/device_communicators/pascal_host_reduce.cu",
+        "model_executor/kernels/linear/affine_w4/pascal_w4a8_gemm.cu",
+        "v1/attention/ops/pascal_flash_prefill.cu",
         "model_executor/layers/quantization/pascal_gguf/*.cu",
         "model_executor/layers/quantization/pascal_gguf/profiles/*.json",
         "model_executor/kernels/linear/scaled_mm/pascal_dp4a_gemm.cu",
