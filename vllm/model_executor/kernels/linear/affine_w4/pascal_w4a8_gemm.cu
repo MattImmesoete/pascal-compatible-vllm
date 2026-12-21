@@ -25,6 +25,7 @@
 // are consumed straight from the packed bytes, with no per-element shuffling.
 #include <torch/extension.h>
 #include <cuda_fp16.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -542,44 +543,44 @@ __global__ void __launch_bounds__(kWarps * 32)
 }
 
 // ---------------------------------------------------------------------------
-// Tile kernel (prefill and mid-size batches): BM tokens x 128 output rows per
-// block, 16 x 16 threads, each thread a (BM / 16) x 8 register tile.  K
+// Tile kernel (prefill and mid-size batches): BM tokens x BN output rows per
+// block, BN/8 x 16 threads, each thread a (BM / 16) x 8 register tile.  K
 // advances 64 columns per step through shared memory with the weight nibbles
 // unpacked to int8 words.  int32 partial sums are folded into fp32 at every
 // group boundary.
 // ---------------------------------------------------------------------------
-constexpr int kBN = 128;
 constexpr int kBKW = 16;  // int32 words (= 64 columns) per step
-constexpr int kLDB = kBN + 4;
-constexpr int kNT = 256;
 
-template <int GW, int BM>  // GW: words (4 columns) per quantization group
-__global__ void __launch_bounds__(kNT, 2)
+template <int GW, int BM, int kBN>  // GW: words (4 columns) per quantization group
+__global__ void __launch_bounds__(2 * kBN, 2)
     gemm_tile(const int4* __restrict__ A, const int4* __restrict__ W,
               const int* __restrict__ S32, const unsigned* __restrict__ SO,
               half* __restrict__ C, const float* __restrict__ sa, int M, int N,
               int KC, int ngroups) {
+  constexpr int kLDB = kBN + 4;
+  constexpr int cols = kBN / 8;
+  constexpr bool two_a = BM * 4 > 2 * kBN;
   constexpr int TM = BM / 16;
   constexpr int LDA = BM + 4;
   __shared__ __align__(16) int sA[2][kBKW][LDA];
   __shared__ __align__(16) int sB[2][kBKW][kLDB];
   const int t = threadIdx.x;
-  const int tx = t & 15, ty = t >> 4;
+  const int tx = t % cols, ty = t / cols;
   const int m0 = blockIdx.y * BM, n0 = blockIdx.x * kBN;
   const int K4 = KC * 2;  // int4 per activation row
 
   // Loader mapping: activations BM rows x 4 int4 (the first BM * 4 threads);
 #if __CUDA_ARCH__ == 610
-  // weights 128 rows x 2 int4 of nibbles (one per thread).
+  // weights BN rows x 2 int4 of nibbles (one per thread).
   // Two adjacent 16-byte vectors per row still fill each sector.
   // The two half warps land 4*LDA = 16 (mod 32) banks apart.
   const int ar = (t >> 6) * 16 + (t & 15), ac = (t >> 4) & 3;
   const bool a_loader = t < BM * 4;
   // A warp now writes 32 distinct banks at each unpack step. Previously
   // lanes 2*i and 2*i+1 wrote words 8*kLDB apart (same bank).
-  const int wr = t & 127, wh = t >> 7;
+  const int wr = t % kBN, wh = t / kBN;
 #else
-  // weights 128 rows x 2 int4 of nibbles (one per thread).
+  // weights BN rows x 2 int4 of nibbles (one per thread).
   const int ar = t >> 2, ac = t & 3;
   const bool a_loader = t < BM * 4;
   const int wr = t >> 1, wh = t & 1;
@@ -601,6 +602,10 @@ __global__ void __launch_bounds__(kNT, 2)
   const int nsteps = KC / 2;  // 64 columns per step
   int4 pa = make_int4(0, 0, 0, 0);
   if (a_loader) pa = __ldg(gA);
+  // The narrower CTA needs two vectors per thread for 64 input rows.
+  int4 pa2;
+  const int4* gA2 = A + (size_t)min(m0 + ar + 32, M - 1) * K4 + ac;
+  if constexpr (two_a) pa2 = __ldg(gA2);
   int4 pw = __ldg(gW);
   auto store_tile = [&](int buf) {
     if (a_loader) {
@@ -609,6 +614,12 @@ __global__ void __launch_bounds__(kNT, 2)
       da[LDA] = pa.y;
       da[2 * LDA] = pa.z;
       da[3 * LDA] = pa.w;
+      if constexpr (two_a) {
+        da[32] = pa2.x;
+        da[32 + LDA] = pa2.y;
+        da[32 + 2 * LDA] = pa2.z;
+        da[32 + 3 * LDA] = pa2.w;
+      }
     }
     // 32 columns of nibbles -> 8 words: (even, odd) per 8-column block.
     int* db = &sB[buf][wh * 8][wr];
@@ -628,7 +639,7 @@ __global__ void __launch_bounds__(kNT, 2)
     // at a time, clamping whole tiles for the inactive output lanes.
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      const int n = n0 + h * 64 + tx * 4;
+      const int n = n0 + h * kBN / 2 + tx * 4;
       const int tile = min(n >> 5, (N - 1) >> 5);
       const auto* src = SO + ((size_t)tile * ngroups + grp) * 32 + (n & 31);
       const uint4 v = __ldg(reinterpret_cast<const uint4*>(src));
@@ -641,7 +652,7 @@ __global__ void __launch_bounds__(kNT, 2)
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       const int n =
-          min(n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + (j - 4)), N - 1);
+          min(n0 + (j < 4 ? tx * 4 + j : kBN / 2 + tx * 4 + (j - 4)), N - 1);
       so[j] = unpack_so(
           __ldg(SO + ((size_t)(n >> 5) * ngroups + grp) * 32 + (n & 31)));
     }
@@ -663,12 +674,13 @@ __global__ void __launch_bounds__(kNT, 2)
 
 #if __CUDA_ARCH__ == 610
   // Expose both halves of the shared double buffer to the scheduler.
-#pragma unroll (GW == 64 && BM == 64 ? 2 : 1)
+#pragma unroll (GW == 64 && BM == 64 && kBN == 128 ? 2 : 1)
 #endif
   for (int s = 0; s < nsteps; s++) {
     const int cur = s & 1, nxt = cur ^ 1;
     if (s + 1 < nsteps) {
       if (a_loader) pa = __ldg(gA + (size_t)(s + 1) * 4);
+      if constexpr (two_a) pa2 = __ldg(gA2 + (size_t)(s + 1) * 4);
       pw = __ldg(gW + (size_t)(s + 1) * 2 * 32);
     }
 #pragma unroll
@@ -677,7 +689,7 @@ __global__ void __launch_bounds__(kNT, 2)
 #pragma unroll
       for (int i = 0; i < TM; i++) av[i] = sA[cur][k][ty * TM + i];
       const int4 b0 = *reinterpret_cast<const int4*>(&sB[cur][k][tx * 4]);
-      const int4 b1 = *reinterpret_cast<const int4*>(&sB[cur][k][64 + tx * 4]);
+      const int4 b1 = *reinterpret_cast<const int4*>(&sB[cur][k][kBN / 2 + tx * 4]);
       const int bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
       for (int i = 0; i < TM; i++)
@@ -704,7 +716,7 @@ __global__ void __launch_bounds__(kNT, 2)
     const float s_a = sa[m];
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-      const int n = n0 + (j < 4 ? tx * 4 + j : 64 + tx * 4 + (j - 4));
+      const int n = n0 + (j < 4 ? tx * 4 + j : kBN / 2 + tx * 4 + (j - 4));
       if (n < N) C[(size_t)m * N + n] = __float2half_rn(accf[i][j] * s_a);
     }
   }
@@ -837,8 +849,19 @@ template <int GW, int BM>
 void launch_tile(const int4* A, const int4* W, const int* S32,
                  const unsigned* SO, half* C, const float* sa, int M, int N,
                  int KC, int ngroups) {
-  dim3 grid((N + kBN - 1) / kBN, (M + BM - 1) / BM);
-  gemm_tile<GW, BM><<<grid, kNT, 0, c10::cuda::getCurrentCUDAStream()>>>(
+  const auto stream = c10::cuda::getCurrentCUDAStream();
+  const int rows = (M + BM - 1) / BM;
+  if constexpr (GW == 64) {
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    if (prop->major == 6 && prop->minor == 1) {
+      // More CTAs reduce the final partial wave on narrower projections.
+      gemm_tile<GW, BM, 64><<<dim3((N + 63) / 64, rows), 128, 0, stream>>>(
+          A, W, S32, SO, C, sa, M, N, KC, ngroups);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
+  gemm_tile<GW, BM, 128><<<dim3((N + 127) / 128, rows), 256, 0, stream>>>(
       A, W, S32, SO, C, sa, M, N, KC, ngroups);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
