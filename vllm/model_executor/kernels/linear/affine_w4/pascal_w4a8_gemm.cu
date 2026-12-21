@@ -569,10 +569,21 @@ __global__ void __launch_bounds__(kNT, 2)
   const int K4 = KC * 2;  // int4 per activation row
 
   // Loader mapping: activations BM rows x 4 int4 (the first BM * 4 threads);
+#if __CUDA_ARCH__ == 610
+  // weights 128 rows x 2 int4 of nibbles (one per thread).
+  // Two adjacent 16-byte vectors per row still fill each sector.
+  // The two half warps land 4*LDA = 16 (mod 32) banks apart.
+  const int ar = (t >> 6) * 16 + (t & 15), ac = (t >> 4) & 3;
+  const bool a_loader = t < BM * 4;
+  // A warp now writes 32 distinct banks at each unpack step. Previously
+  // lanes 2*i and 2*i+1 wrote words 8*kLDB apart (same bank).
+  const int wr = t & 127, wh = t >> 7;
+#else
   // weights 128 rows x 2 int4 of nibbles (one per thread).
   const int ar = t >> 2, ac = t & 3;
   const bool a_loader = t < BM * 4;
   const int wr = t >> 1, wh = t & 1;
+#endif
   const int4* gA = A + (size_t)min(m0 + ar, M - 1) * K4 + ac;
   const int wrow = min(n0 + wr, N - 1);
   const int4* gW = W + ((size_t)(wrow >> 5) * KC + wh) * 32 + (wrow & 31);
@@ -612,6 +623,21 @@ __global__ void __launch_bounds__(kNT, 2)
   // Folds the int32 sums of group `grp` into fp32 and restarts them.
   auto fold = [&](int grp) {
     float2 so[8];
+#if __CUDA_ARCH__ == 610
+    // w4a8_pack pads the tail to 32 rows. Read four adjacent scale pairs
+    // at a time, clamping whole tiles for the inactive output lanes.
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int n = n0 + h * 64 + tx * 4;
+      const int tile = min(n >> 5, (N - 1) >> 5);
+      const auto* src = SO + ((size_t)tile * ngroups + grp) * 32 + (n & 31);
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(src));
+      so[4 * h] = unpack_so(v.x);
+      so[4 * h + 1] = unpack_so(v.y);
+      so[4 * h + 2] = unpack_so(v.z);
+      so[4 * h + 3] = unpack_so(v.w);
+    }
+#else
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       const int n =
@@ -619,6 +645,7 @@ __global__ void __launch_bounds__(kNT, 2)
       so[j] = unpack_so(
           __ldg(SO + ((size_t)(n >> 5) * ngroups + grp) * 32 + (n & 31)));
     }
+#endif
 #pragma unroll
     for (int i = 0; i < TM; i++) {
       const int m = min(m0 + ty * TM + i, M - 1);
@@ -634,6 +661,10 @@ __global__ void __launch_bounds__(kNT, 2)
   store_tile(0);
   __syncthreads();
 
+#if __CUDA_ARCH__ == 610
+  // Expose both halves of the shared double buffer to the scheduler.
+#pragma unroll (GW == 64 && BM == 64 ? 2 : 1)
+#endif
   for (int s = 0; s < nsteps; s++) {
     const int cur = s & 1, nxt = cur ^ 1;
     if (s + 1 < nsteps) {
@@ -959,7 +990,8 @@ torch::Tensor w4a8_gemm(torch::Tensor q, torch::Tensor sa, torch::Tensor sums,
   TORCH_CHECK(wt.dim() == 4 && wt.size(0) == ntiles && wt.size(1) == KC,
               "weights must come from w4a8_pack for this K and N");
   TORCH_CHECK(
-      sot.dim() == 3 && sot.size(0) == ntiles && sot.size(1) == ngroups,
+      sot.dim() == 3 && sot.size(0) == ntiles && sot.size(1) == ngroups &&
+      sot.size(2) == 32,
       "scale/offset must come from w4a8_pack for this K and group size");
   TORCH_CHECK(
       sa.numel() == M && sums.size(0) == M && sums.size(1) == ngroups,
@@ -971,6 +1003,9 @@ torch::Tensor w4a8_gemm(torch::Tensor q, torch::Tensor sa, torch::Tensor sums,
   const int4* A = reinterpret_cast<const int4*>(q.data_ptr<int8_t>());
   const int4* W = reinterpret_cast<const int4*>(wt.data_ptr<uint8_t>());
   const int* S = sums.data_ptr<int>();
+  // Contiguous slices with a storage offset may lack uint4 alignment.
+  if (M > 16 && reinterpret_cast<uintptr_t>(sot.data_ptr()) % 16 != 0)
+    sot = sot.clone();
   const unsigned* SO = reinterpret_cast<const unsigned*>(sot.data_ptr<int>());
   half* C = reinterpret_cast<half*>(out.data_ptr<at::Half>());
   const float* SA = sa.data_ptr<float>();

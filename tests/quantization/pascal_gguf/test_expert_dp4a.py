@@ -44,7 +44,7 @@ def _rounded(x):
     """Round x to int8 per 32 values, as the kernel does."""
     v = x.reshape(x.shape[0], -1, 32)
     amax = v.abs().amax(-1, keepdim=True)
-    q = (v * torch.where(amax > 0, 127.0 / amax, 0.0)).round()
+    q = (v * torch.where(amax > 0, torch.full_like(amax, 127.0) / amax, 0.0)).round()
     return (q.double() * (amax / 127.0).double()).reshape(x.shape)
 
 
@@ -117,3 +117,28 @@ def test_small_calls_stay_fp32(monkeypatch):
     monkeypatch.setenv("PASCAL_GGUF_EXPERT_DP4A", "1")
     got = _run("Q4_K", raw, stride, off_b, x, nrows, idx, start, False, None)
     assert _error(got, exact) < 2e-6
+
+
+@pytest.mark.parametrize("qtype", sorted(mmvq_cuda.QTYPE_IDS))
+@pytest.mark.parametrize("m", [1, 31, 32, 65])
+def test_dense_compact_matches_rounded_reference(qtype, m):
+    import numpy as np
+
+    from .gguf_synth import random_blocks
+
+    fmt = quants.FORMATS[qtype]
+    n, k = 37, 3 * fmt.block_size
+    raw = torch.from_numpy(random_blocks(np.random.default_rng(29), qtype, n * 3))
+    weight = quants.dequantize(qtype, raw).reshape(n, k).double().cuda()
+    x = torch.randn(m, k, generator=torch.Generator().manual_seed(7)).half().cuda()
+    x[-1, :32] = 0
+    expected = _rounded(x.float()) @ weight.T
+    result = mmvq_cuda.dense_dp4a(raw.view(n, -1).cuda(), qtype, x)
+    torch.testing.assert_close(result.double(), expected, atol=1e-3, rtol=1e-4)
+
+
+def test_dense_compact_rejects_wrong_row_length():
+    raw = torch.zeros((7, 144), device="cuda", dtype=torch.uint8)
+    x = torch.zeros((3, 256), device="cuda")
+    with pytest.raises(RuntimeError, match="row length"):
+        mmvq_cuda.dense_dp4a(raw, "Q5_K", x)

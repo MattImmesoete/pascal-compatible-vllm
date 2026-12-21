@@ -282,7 +282,7 @@ def test_every_kernel_dispatch_lists_each_qtype():
         for ids, default in switches:
             assert ids in allowed, (name, ids)
             assert "TORCH_CHECK(false" in default, (name, ids)
-    # exactly one int8-activation dispatch (mmvq); every fp32 dispatch covers every format
+    # One restricted MMVQ switch, three fp32 switches and one dense DP4A switch.
     mm = _qtype_switches(CU.read_text())
     assert sum(ids == int8_ids for ids, _ in mm) == 1
-    assert sum(ids == all_ids for ids, _ in mm) == 3
+    assert sum(ids == all_ids for ids, _ in mm) == 4

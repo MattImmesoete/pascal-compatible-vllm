@@ -693,3 +693,21 @@ def combine(gext, y_all, disp, w32, n_tokens, h):
     out = torch.empty(n_tokens, h, dtype=torch.float32, device=y_all.device)
     gext.moe_combine_f32(y_all, disp.pos, w32, out)
     return out
+
+
+def dense_dp4a(raw_rows: torch.Tensor, qtype: str, x: torch.Tensor) -> torch.Tensor:
+    """Multiply by compact GGUF rows using 32-value Q8 activation groups.
+
+    The caller supplies the actual tensor type, independent of file name and
+    architecture. The result is fp32 and differs from unrounded activations.
+    """
+    if qtype not in QTYPE_IDS:
+        raise ValueError(f"unsupported compact GGUF type {qtype}")
+    if x.ndim < 1 or not x.is_floating_point() or not x.is_cuda:
+        raise ValueError("expected CUDA floating point activations")
+    if raw_rows.ndim != 2 or x.size(-1) == 0:
+        raise ValueError("expected a matrix of raw rows and positive width")
+    with torch.cuda.device(x.device):
+        x2 = x.reshape(-1, x.size(-1)).float().contiguous()
+        out = load().dense_dp4a(raw_rows, QTYPE_IDS[qtype], x2, _grid(x.device))
+    return out.view(*x.shape[:-1], raw_rows.size(0))

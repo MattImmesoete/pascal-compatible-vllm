@@ -1567,7 +1567,7 @@ __global__ void quantize_q8s_kernel(const float* __restrict__ x,
 
 constexpr int DP_BM = 32, DP_KG = 4, DP_BN = 32;
 
-template <int QT, bool FUSED>
+template <int QT, bool FUSED, bool DENSE = false>
 __global__ void __launch_bounds__(128)
     moe_dp4a_kq_kernel(const uint8_t* __restrict__ raw, long long expert_stride,
                        long long off_a, long long off_b,
@@ -1575,8 +1575,10 @@ __global__ void __launch_bounds__(128)
                        const float2* __restrict__ xsc, int ngroups, int nrows,
                        const int* __restrict__ tok_idx,
                        const int* __restrict__ tok_start, float* __restrict__ y,
-                       const int* __restrict__ slots) {
-  static_assert(QT >= 9 && QT <= 11, "K-quant formats only");
+                       const int* __restrict__ slots,
+                       const uint32_t* table = nullptr, int tokens = 0) {
+  static_assert(QT >= 0 && QT <= 11 && (DENSE || QT >= 9));
+  static_assert(!DENSE || !FUSED);
   constexpr int BM = DP_BM, KG = DP_KG, BN = DP_BN;
   constexpr int TN = BN / 16, TM = BM / 8, NW = FUSED ? 2 : 1;
   constexpr int QB = qt_bytes(QT), CODES = QT == 10 ? 48 : 16;
@@ -1591,11 +1593,14 @@ __global__ void __launch_bounds__(128)
       uint16_t Rh[QT == 11 ? NW : 1][QT == 11 ? BN : 1][QT == 11 ? 105 : 1];
   const int tid = threadIdx.x;
   const int e = blockIdx.y;
-  const int t0 = tok_start[e], t1 = tok_start[e + 1];
+  // Dense blocks tile M independently instead of serializing all tokens
+  // in a single expert. There is no token indirection or routing workspace.
+  const int t0 = DENSE ? e * BM : tok_start[e];
+  const int t1 = DENSE ? min(tokens, t0 + BM) : tok_start[e + 1];
   if (t1 <= t0) return;
   const long long src = slots ? (long long)slots[e] : (long long)e;
   const uint8_t* base = raw + src * expert_stride;
-  const long long row_len = (long long)(ngroups / 8) * QB;
+  const long long row_len = (long long)ngroups * 32 / qt_block(QT) * QB;
   const int row0 = blockIdx.x * BN;
   const int tg = tid >> 4, rg = tid & 15;
   for (int tb = t0; tb < t1; tb += BM) {
@@ -1611,7 +1616,36 @@ __global__ void __launch_bounds__(128)
       __syncthreads();
       // weights: one item = (group pair, row, w); the pair shares 32 code
       // bytes (low / high nibbles)
-      if constexpr (QT == 11) {
+      if constexpr (QT < 9) {
+        const int r = tid % BN, k = tid / BN;
+        const int g = g0 + k;
+        int codes[8] = {};
+        float scale = 0.f, minimum = 0.f;
+        if (g < ngroups) {
+          const uint8_t* rp = base + (long long)min(row0 + r, nrows - 1) * row_len;
+          if constexpr (QT <= 4) {
+            load_group<QT>(rp, g, table, codes, scale);
+          } else {
+            const uint8_t* b = rp + (long long)g * QB;
+            constexpr bool five = QT == 6 || QT == 8;
+            constexpr bool affine = QT >= 7;
+            scale = h2f(b);
+            minimum = affine ? -h2f(b + 2) : scale * (five ? 16.f : 8.f);
+            const uint8_t* high = b + (affine ? 4 : 2);
+            const unsigned bits = five ? (unsigned)ld32(high) : 0;
+            const uint8_t* q = high + (five ? 4 : 0);
+#pragma unroll
+            for (int l = 0; l < 32; ++l) {
+              int v = (q[l & 15] >> (l < 16 ? 0 : 4)) & 15;
+              if (five) v |= ((bits >> l) & 1) << 4;
+              codes[l / 4] |= v << (8 * (l & 3));
+            }
+          }
+        }
+        Wd[k][0][r] = make_float2(scale, minimum);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) Ws[k][0][v][r] = codes[v];
+      } else if constexpr (QT == 11) {
         // Q6_K: value = d * sc[16 values] * (code - 32); code - 32 is a signed
         // byte, so there is no offset term. Blocks are 2-byte aligned and are
         // copied to shared memory by consecutive lanes (coalesced; per-row
@@ -1705,7 +1739,16 @@ __global__ void __launch_bounds__(128)
       for (int i = tid; i < KG * BM; i += 128) {
         const int j = i % BM, k = i / BM;
         if (j >= nt) continue;
-        const long long at = (long long)tok_idx[tb + j] * ngroups + g0 + k;
+        const int token = DENSE ? tb + j : tok_idx[tb + j];
+        const long long at = (long long)token * ngroups + g0 + k;
+        if constexpr (QT < 9) {
+          if (g0 + k >= ngroups) {
+            Xd[k][j] = make_float2(0.f, 0.f);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) Xs[k][j][v] = 0;
+            continue;
+          }
+        }
         const uint4* p = reinterpret_cast<const uint4*>(xq + at * 8);
         reinterpret_cast<uint4*>(&Xs[k][j][0])[0] = p[0];
         reinterpret_cast<uint4*>(&Xs[k][j][0])[1] = p[1];
@@ -2674,7 +2717,66 @@ void mmvq_f32_smallt(const at::Tensor& raw, int64_t qtype,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Reuse the compact block decoders, Q8 activation conversion and DP4A
+// accumulator for a dense matrix. Raw rows retain their GGUF representation.
+at::Tensor dense_dp4a(const at::Tensor& raw, int64_t qtype,
+                      const at::Tensor& x, const at::Tensor& table) {
+  TORCH_CHECK(x.is_cuda() && raw.device() == x.device() &&
+              table.device() == x.device(), "expected one CUDA device");
+  TORCH_CHECK(x.dim() == 2 && x.scalar_type() == at::kFloat &&
+              x.is_contiguous() && (uintptr_t)x.data_ptr() % 16 == 0,
+              "x must be contiguous aligned fp32 [M, K]");
+  TORCH_CHECK(raw.dim() == 2 && raw.scalar_type() == at::kByte &&
+              raw.is_contiguous() && (uintptr_t)raw.data_ptr() % 16 == 0,
+              "weights must be aligned uint8 [N, row_bytes]");
+  check_qtype_and_grid(qtype, table);
+  const int64_t m = x.size(0), k = x.size(1), n = raw.size(0);
+  TORCH_CHECK(k > 0 && k <= INT_MAX && k % qt_block(qtype) == 0 &&
+              raw.size(1) == host_row_bytes(qtype, k), "invalid GGUF row length");
+  TORCH_CHECK(m <= 65535 * DP_BM && n <= INT_MAX && x.numel() <= INT_MAX,
+              "matrix too large");
+  const at::cuda::CUDAGuard guard(x.device());
+  auto out = at::empty({m, n}, x.options());
+  if (m == 0 || n == 0) return out;
+  const auto st = c10::cuda::getCurrentCUDAStream();
+  const int groups = k / 32, count = m * groups;
+  auto q = at::empty({count, 8}, x.options().dtype(at::kInt));
+  auto sc = at::empty({count, 2}, x.options());
+  quantize_q8s_kernel<<<(count + 255) / 256, 256, 0, st>>>(
+      x.data_ptr<float>(), reinterpret_cast<uint32_t*>(q.data_ptr<int>()),
+      reinterpret_cast<float2*>(sc.data_ptr<float>()), count);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  const dim3 blocks((n + DP_BN - 1) / DP_BN, (m + DP_BM - 1) / DP_BM);
+  const auto* lut = reinterpret_cast<const uint32_t*>(table.data_ptr<int>()) +
+                    (qtype == 4 ? IQ3XXS_GRID_OFFSET : 0);
+#define DENSE_GGUF(QT)                                                       \
+  moe_dp4a_kq_kernel<QT, false, true><<<blocks, 128, 0, st>>>(               \
+      raw.data_ptr<uint8_t>(), 0, 0, 0,                                      \
+      reinterpret_cast<const uint32_t*>(q.data_ptr<int>()),                  \
+      reinterpret_cast<const float2*>(sc.data_ptr<float>()), groups, n,      \
+      nullptr, nullptr, out.data_ptr<float>(), nullptr, lut, m)
+  switch (qtype) {
+    case 0: DENSE_GGUF(0); break;
+    case 1: DENSE_GGUF(1); break;
+    case 2: DENSE_GGUF(2); break;
+    case 3: DENSE_GGUF(3); break;
+    case 4: DENSE_GGUF(4); break;
+    case 5: DENSE_GGUF(5); break;
+    case 6: DENSE_GGUF(6); break;
+    case 7: DENSE_GGUF(7); break;
+    case 8: DENSE_GGUF(8); break;
+    case 9: DENSE_GGUF(9); break;
+    case 10: DENSE_GGUF(10); break;
+    case 11: DENSE_GGUF(11); break;
+    default: TORCH_CHECK(false, "unsupported dense GGUF type");
+  }
+#undef DENSE_GGUF
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("dense_dp4a", &dense_dp4a);
   m.def("quantize_act", &quantize_act);
   m.def("mmvq", &mmvq);
   m.def("mmvq_f32", &mmvq_f32, pybind11::arg("raw"), pybind11::arg("qtype"),

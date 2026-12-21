@@ -204,3 +204,23 @@ def test_dequantize_tiled_roundtrip(n):
     expected = dequantize_affine_w4(packed, scale, offset)
     assert torch.equal(dequantize_tiled(wt, sot, n, 0, n), expected)
     assert torch.equal(dequantize_tiled(wt, sot, n, 32, n), expected[32:])
+
+
+@needs_dp4a
+def test_w4a8_offset_scale_storage():
+    """Vector loads must also work with a misaligned, contiguous view."""
+    from vllm.model_executor.kernels.linear.affine_w4.pascal_dp4a import (
+        _load_ext,
+        pack_weights,
+    )
+
+    m, n, k, group = 65, 131, 768, 256
+    ext = _load_ext()
+    wt, sot = pack_weights(*make_weights(n, k, group, seed=3))
+    shifted = sot.new_empty(sot.numel() + 1)[1:].view_as(sot)
+    shifted.copy_(sot)
+    x = torch.randn(m, k, device=DEVICE, dtype=torch.half)
+    args = ext.quant_act(x, group)
+    expected = ext.w4a8_gemm(*args, wt, sot, n, group)
+    actual = ext.w4a8_gemm(*args, wt, shifted, n, group)
+    assert torch.equal(expected, actual)

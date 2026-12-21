@@ -277,7 +277,8 @@ __global__ void __launch_bounds__(kThreads, 2) flash_prefill_kernel(Params p) {
     for (int i = 0; i < 4; i++)
 #pragma unroll
       for (int e = 0; e < 8; e++) acc[i][e] *= alpha[i];
-#pragma unroll 4
+    // Longer independent PV chains improve scheduling for packed INT4 KV.
+#pragma unroll (MODE == 2 ? 16 : 4)
     for (int kk = 0; kk < kKeys; kk++) {
       const float4 pp = *reinterpret_cast<const float4*>(&Pt[kk][ty * 4]);
       const float4 v0 = *reinterpret_cast<const float4*>(&Vs[kk][tx * 8]);

@@ -173,8 +173,7 @@ class VocabParallelEmbeddingShardIndices:
         assert self.num_added_elements <= self.num_added_elements_padded
 
 
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
-def get_masked_input_and_mask(
+def _masked_input_and_mask(
     input_: torch.Tensor,
     org_vocab_start_index: int,
     org_vocab_end_index: int,
@@ -199,6 +198,40 @@ def get_masked_input_and_mask(
     vocab_mask = org_vocab_mask | added_vocab_mask
     input_ = vocab_mask * (input_ - valid_offset)
     return input_, ~vocab_mask
+
+
+_compiled_mask = torch.compile(
+    _masked_input_and_mask,
+    dynamic=True,
+    backend=current_platform.simple_compile_backend,
+)
+
+
+def get_masked_input_and_mask(
+    input_: torch.Tensor,
+    org_vocab_start_index: int,
+    org_vocab_end_index: int,
+    num_org_vocab_padding: int,
+    added_vocab_start_index: int,
+    added_vocab_end_index: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Inductor rejects pre-Volta CUDA even with a Pascal-capable Triton.
+    # Use the actual tensor device, including on mixed-generation hosts.
+    mask = _compiled_mask
+    if (
+        input_.is_cuda
+        and current_platform.is_cuda()
+        and torch.cuda.get_device_capability(input_.device) < (7, 0)
+    ):
+        mask = _masked_input_and_mask
+    return mask(
+        input_,
+        org_vocab_start_index,
+        org_vocab_end_index,
+        num_org_vocab_padding,
+        added_vocab_start_index,
+        added_vocab_end_index,
+    )
 
 
 # --8<-- [start:vocab_parallel_embedding]
